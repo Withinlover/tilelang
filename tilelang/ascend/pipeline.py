@@ -16,6 +16,7 @@ from tilelang.backend.pass_pipeline.pipeline_utils import (
 
 from . import transform as ascend_transform
 from .target import target_is_pto
+from .transform.distributed_p0 import has_distributed_calls, prepare_distributed_p0, preserves_order
 
 _MERGE_UB_ALIGNMENT = 32
 
@@ -58,6 +59,13 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
         mod = tilelang.transform.LetInline()(mod)
     mod = tilelang.transform.AddWrapperForSingleBufStore()(mod)
     mod = tilelang.transform.LegalizeNegativeIndex()(mod)
+    mod = prepare_distributed_p0(mod)
+    # The local scheduler does not model remote Ready/ACK or Work edges.
+    # Keep TD PrimFuncs on the existing manual route; siblings still take
+    # the original auto-schedule path, even in the same IRModule.
+    has_ordered = any(preserves_order(func) for func in mod.functions.values() if isinstance(func, tirx.PrimFunc))
+    if has_ordered and target_is_pto(target):
+        raise ValueError("Ascend distributed P0 only supports the AscendC pass pipeline")
     if should_enable_race_check(pass_ctx=pass_ctx):
         mod = tilelang.transform.VerifyParallelLoop()(mod)
     mod = tilelang.transform.InjectAssumes()(mod)
@@ -111,19 +119,25 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = ascend_transform.AscendInsertOOBPadding()(mod)
 
     if auto_schedule_enabled:
-        mod = ascend_transform.NormalizeControlFlowForSchedule()(mod)
-        mod = ascend_transform.NormalizeConflictHints()(mod)
-        mod = ascend_transform.MaterializeScheduleUnits()(mod)
-        mod = ascend_transform.AssignCore()(mod)
-        mod = ascend_transform.AnnotateMultiBufferEligible()(mod)
-        mod = ascend_transform.EstimateLatency()(mod)
-        mod = ascend_transform.AutoSchedule()(mod)
-        mod = ascend_transform.PrepareMultiBuffer()(mod)
-        mod = ascend_transform.ResolveCore()(mod)
-        mod = ascend_transform.InsertSync()(mod)
-        mod = ascend_transform.MaterializeMultiBuffer()(mod)
-        mod = ascend_transform.LowerScheduledTIR()(mod)
-        mod = ascend_transform.RestoreWhileLoops()(mod)
+        sched = tirx.transform.Filter(lambda f: not preserves_order(f))(mod) if has_ordered else mod
+        sched = ascend_transform.NormalizeControlFlowForSchedule()(sched)
+        sched = ascend_transform.NormalizeConflictHints()(sched)
+        sched = ascend_transform.MaterializeScheduleUnits()(sched)
+        sched = ascend_transform.AssignCore()(sched)
+        sched = ascend_transform.AnnotateMultiBufferEligible()(sched)
+        sched = ascend_transform.EstimateLatency()(sched)
+        sched = ascend_transform.AutoSchedule()(sched)
+        sched = ascend_transform.PrepareMultiBuffer()(sched)
+        sched = ascend_transform.ResolveCore()(sched)
+        sched = ascend_transform.InsertSync()(sched)
+        sched = ascend_transform.MaterializeMultiBuffer()(sched)
+        sched = ascend_transform.LowerScheduledTIR()(sched)
+        sched = ascend_transform.RestoreWhileLoops()(sched)
+
+        if has_ordered:
+            mod.update(sched)
+        else:
+            mod = sched
 
     mod = tilelang.transform.Simplify()(mod)
 
@@ -192,6 +206,9 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
 
     if not auto_schedule_enabled:
         mod = ascend_transform.InferBufferAliases()(mod)
+    elif has_ordered:
+        manual = tirx.transform.Filter(has_distributed_calls)(mod)
+        mod.update(ascend_transform.InferBufferAliases()(manual))
     mod = ascend_transform.MergeUBAllocations(
         align_bytes=_MERGE_UB_ALIGNMENT,
         disable_reuse=disable_reuse,

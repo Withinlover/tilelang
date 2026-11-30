@@ -6,6 +6,7 @@
 #include "support/check.h"
 #include <string>
 #include <tvm/ir/transform.h>
+#include <tvm/ir/op.h>
 #include <tvm/tirx/builtin.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/stmt_functor.h>
@@ -62,6 +63,7 @@ public:
 
   void VisitExpr_(const CallNode *op) final {
     // Detect tvm_access_ptr writes. Be conservative if rw_mask is non-constant.
+    static const Op distributed_region = Op::Get("tl.distributed.region");
     if (op->op.same_as(builtin::tvm_access_ptr())) {
       if (op->args.size() == 5U) {
         if (const VarNode *buf = op->args[1].as<VarNode>()) {
@@ -74,6 +76,16 @@ public:
             written_.insert(buf);
           }
         }
+      }
+    } else if (op->op.same_as(distributed_region)) {
+      // The Ascend P0 carrier retains the backing GM parameter and the access
+      // mask until device CodeGen. For signal wait, the mask also covers
+      // external writes by the peer, not a write issued by the waiting core.
+      ICHECK_EQ(op->args.size(), 4U);
+      const auto *buf = op->args[0].as<VarNode>();
+      const auto *mask = op->args[3].as<IntImmNode>();
+      if (buf && param_or_data_vars_.count(buf) && (!mask || (mask->value & 2))) {
+        written_.insert(buf);
       }
     } else {
       // Generic fallback: mark buffers that appear as

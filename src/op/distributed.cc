@@ -23,6 +23,8 @@ using tirx::TScriptPrinterName;
 TL_DIST_OP("rank", 0, kPure);
 TL_DIST_OP("world_size", 0, kPure);
 TL_DIST_OP("remote", 2, kPure);
+// Post-frontend descriptor: (GM base pointer, element offset, count, mask).
+TL_DIST_OP("region", 4, kPure);
 TL_DIST_OP("put", 2, kOpaque);
 TL_DIST_OP("get", 2, kOpaque);
 TL_DIST_OP("wait", 1, kOpaque);
