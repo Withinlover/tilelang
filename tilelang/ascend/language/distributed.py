@@ -1,0 +1,186 @@
+"""Ascend P0 communication DSL (frontend only; not a runnable kernel backend).
+
+All lengths and indices are in elements. HCCL handles, physical addresses,
+memory ordering implementation and request lowering do not belong in this IR.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from tvm import arith, ir, tirx
+from tvm.script import tirx as _T
+
+from tilelang.utils.language import to_buffer_region, to_tile_region
+
+__all__ = ["rank", "world_size", "remote", "put", "get", "wait", "put_signal", "signal", "wait_until"]
+
+_DATA_DTYPES = {"int32", "float32"}
+
+
+@dataclass(frozen=True)
+class _Remote:
+    region: tirx.BufferRegion
+    peer: tirx.PrimExpr
+    is_signal: bool
+
+
+@dataclass(frozen=True)
+class _Work:
+    token: tirx.Var
+
+
+def _unwrap(value):
+    return value.value if isinstance(value, _T.meta_var) else value
+
+
+def _call(name, dtype, *args):
+    return tirx.Call(dtype, ir.Op.get("tl.distributed." + name), list(args))
+
+
+def rank():
+    """Logical rank in the active world."""
+    return _call("rank", "int32")
+
+
+def world_size():
+    """Number of ranks in the active world."""
+    return _call("world_size", "int32")
+
+
+def _integer(value, dtype, name, lo, hi):
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a scalar integer")
+    if isinstance(value, int):
+        if not lo <= value <= hi:
+            raise ValueError(f"{name} is outside [{lo}, {hi}]")
+        if dtype == "uint64" and value >= 2**63:
+            return tirx.Cast("uint64", tirx.const(value - 2**64, "int64"))
+        return tirx.const(value, dtype)
+    if not isinstance(value, tirx.PrimExpr) or not str(value.dtype).startswith(("int", "uint")) or "x" in str(value.dtype):
+        raise TypeError(f"{name} must be a scalar integer")
+    value = arith.Analyzer().simplify(value)
+    if isinstance(value, tirx.IntImm) and not lo <= value.value <= hi:
+        raise ValueError(f"{name} is outside [{lo}, {hi}]")
+    if dtype == "int32" and value.dtype != "int32":
+        raise TypeError(f"{name} must be int32")
+    return value if value.dtype == dtype else tirx.Cast(dtype, value)
+
+
+def _region(value, *, signal):
+    r = to_buffer_region(value)
+    if r.buffer.scope() != "global":
+        raise ValueError("P0 communication requires a GM buffer")
+    dtype = str(r.buffer.dtype)
+    if signal and dtype != "uint64":
+        raise TypeError("A signal slot must be uint64")
+    if not signal and dtype not in _DATA_DTYPES:
+        raise TypeError("P0 data windows must be int32 or float32")
+    analyzer = arith.Analyzer()
+    for bound, dim in zip(r.region, r.buffer.shape):
+        if any(analyzer.can_prove(c) for c in (bound.min < 0, bound.extent < 0, bound.min + bound.extent > dim)):
+            raise ValueError("Communication slice is out of bounds")
+    stride = 1
+    for dim, actual in reversed(list(zip(r.buffer.shape, r.buffer.strides))):
+        if not analyzer.can_prove(actual == stride):
+            raise ValueError("P0 requires compact row-major GM storage")
+        stride *= dim
+    if signal:
+        if not all(analyzer.can_prove(b.extent == 1) for b in r.region):
+            raise ValueError("Expected exactly one uint64 signal slot")
+    else:
+        nonempty = not any(analyzer.can_prove(b.extent == 0) for b in r.region)
+        if nonempty:
+            outer_multi = False
+            for b, dim in zip(r.region, r.buffer.shape):
+                if outer_multi and not (analyzer.can_prove(b.min == 0) and analyzer.can_prove(b.extent == dim)):
+                    raise ValueError("P0 requires a contiguous GM tile")
+                outer_multi |= not analyzer.can_prove(b.extent <= 1)
+    return r
+
+
+def remote(region, *, peer):
+    """Describe a registered data region or a single signal slot on a peer."""
+    p = _integer(peer, "int32", "peer", 0, 2**31 - 1)
+    is_signal = str(to_buffer_region(region).buffer.dtype) == "uint64"
+    return _T.meta_var(_Remote(_region(region, signal=is_signal), p, is_signal))
+
+
+def _remote(value, *, signal):
+    value = _unwrap(value)
+    if not isinstance(value, _Remote) or value.is_signal != signal:
+        kind = "signal slot" if signal else "data region"
+        raise TypeError(f"Expected TD.remote(...) describing a {kind}")
+    return value
+
+
+def _operand(ref, access):
+    return _call("remote", "handle", to_tile_region(ref.region, access), ref.peer)
+
+
+def _match(a, b):
+    if a.buffer.dtype != b.buffer.dtype:
+        raise TypeError("Transfer source and destination must have matching dtypes")
+    analyzer = arith.Analyzer()
+
+    def shape(r):
+        return [x.extent for x in r.region if not analyzer.can_prove(x.extent == 1)]
+
+    lhs, rhs = shape(a), shape(b)
+    if len(lhs) != len(rhs) or any(not analyzer.can_prove(x == y) for x, y in zip(lhs, rhs)):
+        raise ValueError("Transfer source and destination must have matching tile shapes")
+
+
+def _submit(name, *args):
+    # Emit once at submission, not on TD.wait or each reuse of a Work.
+    return _T.meta_var(_Work(_T.bind(_call(name, "handle", *args))))
+
+
+def put(src, remote_dst):
+    """Submit a write; wait on the returned Work before reusing src."""
+    src = _region(src, signal=False)
+    ref = _remote(remote_dst, signal=False)
+    _match(src, ref.region)
+    return _submit("put", to_tile_region(src, "r"), _operand(ref, "w"))
+
+
+def get(remote_src, dst):
+    """Submit a read; wait on the returned Work before consuming dst."""
+    ref = _remote(remote_src, signal=False)
+    dst = _region(dst, signal=False)
+    _match(ref.region, dst)
+    return _submit("get", _operand(ref, "r"), to_tile_region(dst, "w"))
+
+
+def wait(work):
+    """Wait for the local completion point (not remote consumption)."""
+    work = _unwrap(work)
+    if not isinstance(work, _Work):
+        raise TypeError("TD.wait expects a Work returned by a TD submission")
+    _T.evaluate(_call("wait", "void", work.token))
+
+
+def _counter(value, *, increment):
+    return _integer(value, "uint64", "signal increment" if increment else "signal threshold", int(increment), 2**64 - 1)
+
+
+def put_signal(src, remote_dst, *, signal, value=1):
+    """Submit a write followed by a single release publication, even if empty."""
+    src = _region(src, signal=False)
+    ref, flag = _remote(remote_dst, signal=False), _remote(signal, signal=True)
+    _match(src, ref.region)
+    if not arith.Analyzer().can_prove(ref.peer == flag.peer):
+        raise ValueError("Payload and signal must identify the same peer")
+    return _submit("put_signal", to_tile_region(src, "r"), _operand(ref, "w"), _operand(flag, "rw"), _counter(value, increment=True))
+
+
+def signal(remote_signal, *, value=1):
+    """Submit an ordered increment to a remote uint64 slot."""
+    ref = _remote(remote_signal, signal=True)
+    return _submit("signal", _operand(ref, "rw"), _counter(value, increment=True))
+
+
+def wait_until(signal, *, value):
+    """Wait for a local uint64 counter >= value with logical acquire semantics."""
+    slot = _region(signal, signal=True)
+    _T.evaluate(_call("wait_until", "void", to_tile_region(slot, "r"), _counter(value, increment=False)))

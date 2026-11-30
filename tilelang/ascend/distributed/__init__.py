@@ -1,0 +1,251 @@
+"""Host facade for the Ascend P0 spike; import as dist.
+
+The launcher owns device selection, root-info distribution, cross-stream event
+dependencies, and a non-owning NPU tensor importer. There is one world per
+process. No device communication is implemented by this module.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from math import prod
+from threading import RLock
+from collections.abc import Callable
+
+from ._hccl import ROOT_INFO_BYTES, Hccl
+
+__all__ = ["configure_hccl", "init", "alloc_window", "alloc_signal", "close", "finalize", "host", "wait"]
+
+_lock = RLock()
+_launch = None
+_world = None
+_generation = 0
+
+
+@dataclass(frozen=True)
+class _Launch:
+    rank: int
+    size: int
+    root_info: bytes | None
+    communicator: int | None
+    tensor_from_address: Callable
+    current_stream: Callable | None
+
+
+@dataclass(eq=False)
+class HostWork:
+    generation: int
+    event: int
+    stream: object
+    error: Exception | None = None
+    done: bool = False
+
+
+@dataclass
+class _World:
+    generation: int
+    comm: int
+    owned: bool
+    native: Hccl
+    stream: object
+    device: int
+    resources: dict = field(default_factory=dict)
+    pending: set[HostWork] = field(default_factory=set)
+
+
+def configure_hccl(*, rank, world_size, tensor_from_address, root_info=None, communicator=None, current_stream=None):
+    """Provide launcher bindings before dist.init.
+
+    Provide either HCCL root-info bytes or a borrowed communicator handle.
+    tensor_from_address(address, shape, dtype, device) returns a contiguous,
+    non-owning NPU tensor of exactly that view; it must never free the pointer.
+    All tensor aliases become invalid on close/finalize. An explicit stream
+    must refer to the current device (as must current_stream's result).
+    """
+    global _launch
+    with _lock:
+        if _world is not None:
+            raise RuntimeError("Cannot reconfigure an active world")
+        if type(rank) is not int or type(world_size) is not int or not 0 <= rank < world_size <= 2**31 - 1:
+            raise ValueError("Invalid logical rank or world size")
+        if (root_info is None) == (communicator is None):
+            raise ValueError("Provide exactly one of root_info and communicator")
+        if root_info is not None and (not isinstance(root_info, bytes) or len(root_info) != ROOT_INFO_BYTES):
+            raise ValueError(f"Expected {ROOT_INFO_BYTES} HcclRootInfo bytes")
+        if communicator is not None and (type(communicator) is not int or communicator <= 0):
+            raise ValueError("Expected a non-null HcclComm address")
+        if not callable(tensor_from_address) or (current_stream is not None and not callable(current_stream)):
+            raise TypeError("Launcher stream provider and tensor importer must be callable")
+        _launch = _Launch(rank, world_size, root_info, communicator, tensor_from_address, current_stream)
+
+
+def _stream_handle(stream):
+    handle = getattr(stream, "npu_stream", stream)
+    if type(handle) is not int or handle < 0:
+        raise TypeError("Expected an ACL stream handle or an NPU Stream")
+    return handle
+
+
+def _stream_on_device(stream, device):
+    bound = getattr(getattr(stream, "device", None), "index", None)
+    if bound is not None and bound != device:
+        raise ValueError("The stream belongs to another device")
+    return _stream_handle(stream)
+
+
+def init(*, stream=None):
+    """Bind a single logical world and an actual current-device stream."""
+    global _world, _generation
+    with _lock:
+        if _world is not None:
+            raise RuntimeError("A distributed world is already active")
+        if _launch is None:
+            raise RuntimeError("The launcher must call dist.configure_hccl before dist.init")
+        native = Hccl()
+        device = native.device()
+        if stream is None:
+            if _launch.current_stream is None:
+                import torch_npu
+
+                stream = torch_npu.npu.current_stream()
+            else:
+                stream = _launch.current_stream()
+        _stream_on_device(stream, device)
+        owned = _launch.communicator is None
+        comm = native.init(_launch.rank, _launch.size, _launch.root_info) if owned else _launch.communicator
+        try:
+            if native.identity(comm) != (_launch.rank, _launch.size):
+                raise RuntimeError("HCCL communicator does not match the launcher's logical world")
+        except Exception:
+            if owned:
+                native.destroy(comm)
+            raise
+        _generation += 1
+        _world = _World(_generation, comm, owned, native, stream, device)
+
+
+def _active():
+    if _world is None:
+        raise RuntimeError("No active distributed world")
+    if _world.native.device() != _world.device:
+        raise RuntimeError("The current ACL device does not match the active world")
+    return _world
+
+
+def _allocate(shape, dtype, *, signal):
+    with _lock:
+        world = _active()
+        shape = tuple(shape)
+        if any(type(d) is not int or d < 0 or d >= 2**63 for d in shape):
+            raise ValueError("Window shape must contain nonnegative integer dimensions")
+        dtype = str(dtype).removeprefix("torch.")
+        if not signal and dtype not in {"int32", "float32"}:
+            raise TypeError("P0 data windows must be int32 or float32")
+        nbytes = prod(shape) * (8 if signal else 4)
+        if nbytes >= 2**64:
+            raise OverflowError("Logical window exceeds uint64 bytes")
+        mem = world.native.allocate(world.comm, nbytes, signal, _stream_handle(world.stream))
+        try:
+            tensor = _launch.tensor_from_address(mem.pointer, shape, dtype, world.device)
+            if (
+                tuple(tensor.shape) != shape
+                or str(tensor.dtype).removeprefix("torch.") != dtype
+                or not tensor.is_contiguous()
+                or getattr(tensor.device, "type", None) not in {"npu", "privateuseone"}
+                or tensor.device.index != world.device
+                or (nbytes and tensor.data_ptr() != mem.pointer)
+            ):
+                raise ValueError("Launcher importer did not return the requested contiguous NPU view")
+        except Exception:
+            world.native.close(mem)
+            raise
+        world.resources[id(tensor)] = (tensor, mem)
+        return tensor
+
+
+def alloc_window(shape, dtype):
+    """Allocate a symmetric data window. Each rank calls in matching order."""
+    return _allocate(shape, dtype, signal=False)
+
+
+def alloc_signal(shape):
+    """Allocate a symmetric uint64 window with zero-initialized counters."""
+    return _allocate(shape, "uint64", signal=True)
+
+
+class _Host:
+    @staticmethod
+    def barrier(*, stream=None):
+        """Enqueue an HCCL barrier, followed by a completion event on this stream."""
+        with _lock:
+            world = _active()
+            stream = world.stream if stream is None else stream
+            handle = _stream_on_device(stream, world.device)
+            work = HostWork(world.generation, world.native.barrier(world.comm, handle), stream)
+            world.pending.add(work)
+            return work
+
+
+host = _Host()
+
+
+def _complete(world, work):
+    if not work.done:
+        if work not in world.pending:
+            raise ValueError("HostWork was not created by this world")
+        try:
+            world.native.complete_event(work.event)
+        except Exception as exc:
+            work.error = exc
+        finally:
+            world.pending.remove(work)
+            work.done = True
+    if work.error is not None:
+        raise work.error
+
+
+def wait(work):
+    """Observe this generation's exact saved completion (or failure)."""
+    if not isinstance(work, HostWork):
+        raise TypeError("Expected HostWork from dist.host.barrier")
+    with _lock:
+        world = _active()
+        if work.generation != world.generation:
+            raise ValueError("HostWork belongs to another initialization generation")
+        _complete(world, work)
+
+
+def _drain(world):
+    world.native.sync_stream(_stream_handle(world.stream))
+    for work in tuple(world.pending):
+        _complete(world, work)
+
+
+def close(resource):
+    """Deregister and free a base tensor allocated by this world.
+
+    The caller must already have fenced other streams and remote consumers.
+    A slice is not a closeable resource, and all of its aliases become invalid.
+    """
+    with _lock:
+        world = _active()
+        entry = world.resources.get(id(resource))
+        if entry is None or entry[0] is not resource:
+            raise ValueError("Expected a base allocation owned by this world")
+        _drain(world)
+        world.native.close(entry[1])
+        del world.resources[id(resource)]
+
+
+def finalize():
+    """Drain local work, free owned windows, and destroy an owned communicator."""
+    global _world
+    with _lock:
+        world = _active()
+        _drain(world)
+        for key in reversed(tuple(world.resources)):
+            world.native.close(world.resources[key][1])
+            del world.resources[key]
+        if world.owned:
+            world.native.destroy(world.comm)
+        _world = None
