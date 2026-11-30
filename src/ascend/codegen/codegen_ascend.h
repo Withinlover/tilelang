@@ -20,6 +20,11 @@ public:
   using CodeGenC::PrintType;
 
   void Init(bool output_ssa);
+  // Only the native source exporter may enable the AOT ABI.
+  void EnableDistributedP0(bool allow_relaxed) {
+    enable_distributed_p0_ = true;
+    allow_relaxed_p0_ = allow_relaxed;
+  }
   void AddFunction(const PrimFunc &f);
   void PrintFuncPrefix(std::ostream &os) final;
   void PrintType(DataType t, std::ostream &os) final; // NOLINT(*)
@@ -111,6 +116,13 @@ private:
   int simtvf_helper_counter_{0};
   int simdvf_helper_counter_{0};
   VFMode vf_mode_{VFMode::kNone};
+
+  bool enable_distributed_p0_{false};
+  bool allow_relaxed_p0_{false};
+  bool has_distributed_p0_{false};
+  bool inside_p0_vector_{false};
+  bool EmitDistributedP0_(const CallNode *op, std::ostream &os);
+  std::unordered_map<const VarNode *, size_t> p0_param_index_;
 
   bool has_gemm_l0_{false};
   bool has_gemm_l1_{false};

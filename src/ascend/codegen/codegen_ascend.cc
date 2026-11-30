@@ -339,6 +339,20 @@ std::string GetStringImmArg(const CallNode *op, size_t index,
                 << ") must be a StringImm, but got " << op->args[index];
   return value->value;
 }
+std::string_view DistributedP0Op(const CallNode *call) {
+  const auto *op = call->op.as<OpNode>();
+  constexpr std::string_view prefix = "tl.distributed.";
+  if (op == nullptr)
+    return {};
+  std::string_view name(op->name.data(), op->name.size());
+  return name.substr(0, prefix.size()) == prefix ? name.substr(prefix.size())
+                                                 : std::string_view{};
+}
+
+bool IsDistributedP0Submit(std::string_view op) {
+  return op == "put" || op == "get" || op == "put_signal" || op == "signal";
+}
+
 } // namespace
 
 CodeGenTileLangAscend::VFModeScope::VFModeScope(CodeGenTileLangAscend *codegen,
@@ -583,6 +597,9 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   has_gemm_l0_ = false;
   has_gemm_l1_ = false;
   has_philox_rng_ = false;
+  has_distributed_p0_ = false;
+  inside_p0_vector_ = false;
+  p0_param_index_.clear();
   require_batch_mode_ = false;
   ascend_rng_state_var_.clear();
   unroll_factor_.clear();
@@ -604,8 +621,18 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   bool has_nd2nz_post_copy = false;
   bool has_cooperative_groups = false;
   int vector_count = 2;
+  bool incompatible_p0 = false, requires_relaxed = false;
+  bool single_aiv_regions = true;
   tirx::PostOrderVisit(f->body, [&](const ffi::ObjectRef &n) {
+    if (const auto *alloc = n.as<AllocBufferNode>()) {
+      auto scope = GetPtrStorageScope(alloc->buffer->data);
+      incompatible_p0 |= scope == "shared" || GetAscendScopeQualifier(scope) == "__ubuf__";
+    }
+    if (const auto *attr = n.as<AttrStmtNode>()) {
+      incompatible_p0 |= attr->attr_key == tirx::attr::pragma_import_c;
+    }
     if (const auto *block = n.as<SBlockNode>()) {
+      incompatible_p0 |= block->name_hint == "SIMD_VF" || block->name_hint == "SIMT_VF";
       if (block->name_hint == "CUBE")
         has_cube = true;
       else if (block->name_hint == "VECTOR") {
@@ -618,10 +645,16 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
                  "2, got "
               << opt.value();
           vector_count = count->value;
+          single_aiv_regions &= (vector_count == 1);
+        } else {
+          single_aiv_regions = false;
         }
       }
     }
     if (const auto *call = n.as<CallNode>()) {
+      auto dist_op = DistributedP0Op(call);
+      has_distributed_p0_ |= !dist_op.empty();
+      requires_relaxed |= dist_op == "wait_until";
       if (call->op.same_as(tl::ascend_cross_core_set_flag()) ||
           call->op.same_as(tl::ascend_cross_core_wait_flag())) {
         ICHECK_EQ(call->args.size(), 3)
@@ -712,6 +745,30 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     kernel_mode_ = AscendKernelMode::kVector;
   }
 
+  if (has_distributed_p0_) {
+    ICHECK(enable_distributed_p0_)
+        << "Distributed P0 requires the explicit AscendC AOT source exporter; "
+           "the standard JIT launcher does not bind its HCCL windows.";
+    ICHECK(!requires_relaxed || allow_relaxed_p0_)
+        << "Distributed P0 strict wait_until requires a payload acquire; "
+           "CANN 9.2 AIN WaitSignal only supplies RELAX counter polling.";
+    ICHECK(!incompatible_p0)
+        << "Distributed P0 reserves UB for AIN and does not support VF, user UB allocations or imported C";
+    ICHECK(kernel_mode_ != AscendKernelMode::kCube &&
+           (kernel_mode_ != AscendKernelMode::kMix || single_aiv_regions))
+        << "Distributed P0 requires a vector kernel or one active AIV in an explicit mixed kernel";
+    ICHECK_LE(f->params.size(), 16) << "Exceeded Distributed P0 launch table capacity";
+    auto grid = f->GetAttr<ffi::Map<ffi::String, PrimExpr>>("thread_extent");
+    ICHECK(grid && grid.value().count("blockIdx.x") &&
+           is_const_int(grid.value()["blockIdx.x"], 1))
+        << "Distributed P0 requires exactly one block";
+    name_supply_->ReserveName("tl_p0_launch");
+    name_supply_->ReserveName("tl_p0_context");
+    for (size_t i = 0; i < f->params.size(); ++i)
+      p0_param_index_[f->params[i].get()] = i;
+    preamble_stream_ << "#include <tl_templates/ascend/distributed_p0.h>\n";
+  }
+
   auto global_symbol = f->GetAttr<ffi::String>(tvm::attr::kGlobalSymbol);
   ICHECK(global_symbol) << "CodeGenTileLangAscend: Expect PrimFunc to have the "
                            "global_symbol attribute";
@@ -759,10 +816,19 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     }
     stream << ' ' << vid;
   }
+  if (has_distributed_p0_) {
+    if (!f->params.empty())
+      stream << ", ";
+    stream << "__gm__ const tl::dist_p0::Launch *tl_p0_launch";
+  }
   stream << ") {\n";
   this->PreFunctionBody(f);
+  if (has_distributed_p0_)
+    stream << "  tl::dist_p0::Context tl_p0_context(tl_p0_launch);\n";
   int func_scope = this->BeginScope();
   this->PrintStmt(f->body);
+  if (has_distributed_p0_)
+    stream << "  tl_p0_context.Finish();\n";
   this->EndScope(func_scope);
   this->PrintIndent();
   this->stream << "}\n\n";
@@ -957,6 +1023,8 @@ void CodeGenTileLangAscend::VisitStmt_(const SBlockNode *op) {
     return;
   }
   if (op->name_hint == "VECTOR") {
+    bool was_inside_vector = inside_p0_vector_;
+    inside_p0_vector_ = true;
     if (kernel_mode_ == AscendKernelMode::kMix) {
       PrintIndent();
       stream << "if ASC_IS_AIV {\n";
@@ -978,6 +1046,7 @@ void CodeGenTileLangAscend::VisitStmt_(const SBlockNode *op) {
     } else {
       PrintStmt(op->body);
     }
+    inside_p0_vector_ = was_inside_vector;
     return;
   }
   if (op->name_hint == "SIMD_VF") {
@@ -1844,7 +1913,63 @@ bool CodeGenTileLangAscend::EmitAscendMemoryCall_(const CallNode *op) {
   return true;
 }
 
+bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
+                                               std::ostream &os) {
+  auto name = DistributedP0Op(op);
+  if (name.empty())
+    return false;
+  ICHECK(has_distributed_p0_ && IsOutsideVF());
+  if (name == "rank" || name == "world_size") {
+    os << "tl_p0_context." << (name == "rank" ? "Rank()" : "WorldSize()");
+    return true;
+  }
+  ICHECK(kernel_mode_ == AscendKernelMode::kVector || inside_p0_vector_)
+      << "Distributed P0 communication must execute inside T.Vector(1), not on the AIC";
+  if (name == "region") {
+    ICHECK_EQ(op->args.size(), 4U);
+    const auto *base = op->args[0].as<VarNode>();
+    auto param = p0_param_index_.find(base);
+    ICHECK(base && param != p0_param_index_.end())
+        << "Distributed P0 windows must be backed by a GM kernel parameter";
+    const auto *ptr = base->type_annotation.as<PointerTypeNode>();
+    ICHECK(ptr && ptr->storage_scope == "global");
+    const auto *type = ptr->element_type.as<PrimTypeNode>();
+    ICHECK(type && (type->dtype == DataType::Int(32) ||
+                    type->dtype == DataType::Float(32) ||
+                    type->dtype == DataType::UInt(64)))
+        << "Distributed P0 expects int32/float32 data or uint64 signals";
+    os << "tl::dist_p0::Region{" << param->second << ", " << type->dtype.bytes()
+       << ", static_cast<uint64_t>(" << PrintExpr(op->args[1])
+       << "), static_cast<uint64_t>(" << PrintExpr(op->args[2]) << ")}";
+    return true;
+  }
+  if (name == "remote") {
+    ICHECK_EQ(op->args.size(), 2U);
+    os << "tl::dist_p0::Remote{" << PrintExpr(op->args[0]) << ", "
+       << PrintExpr(op->args[1]) << "}";
+    return true;
+  }
+  const char *method = name == "put"          ? "Put"
+                       : name == "get"        ? "Get"
+                       : name == "put_signal" ? "PutSignal"
+                       : name == "signal"     ? "Signal"
+                       : name == "wait"       ? "Wait"
+                       : name == "wait_until" ? "PollRelaxed"
+                                               : nullptr;
+  ICHECK(method) << "Unsupported Distributed P0 intrinsic " << std::string(name);
+  os << "tl_p0_context." << method << "(";
+  for (size_t i = 0; i < op->args.size(); ++i) {
+    if (i != 0)
+      os << ", ";
+    os << PrintExpr(op->args[i]);
+  }
+  os << ")";
+  return true;
+}
+
 void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
+  if (EmitDistributedP0_(op, os))
+    return;
   std::string simd_op_name;
   if (IsSimdOp(op, &simd_op_name)) {
     if (!IsInsideSimdVF()) {
@@ -3252,6 +3377,15 @@ void CodeGenTileLangAscend::VisitStmt_(const AllocBufferNode *op) {
 }
 
 void CodeGenTileLangAscend::VisitStmt_(const BindNode *op) {
+  if (const auto *call = op->value.as<CallNode>()) {
+    if (IsDistributedP0Submit(DistributedP0Op(call))) {
+      std::string vid = AllocVarID(op->var.get());
+      std::string rhs = PrintExpr(op->value);
+      PrintIndent();
+      stream << "tl::dist_p0::Work " << vid << " = " << rhs << ";\n";
+      return;
+    }
+  }
   // Inside SimdVF body, bindings for vector registers and masks need concrete
   // CCE-friendly types instead of generic C handle printing.
   if (IsInsideSimdVF()) {
