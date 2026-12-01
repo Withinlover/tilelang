@@ -380,3 +380,44 @@ Raw paired timings and load snapshots are under
 `build/p0-official-tilelang/receipts/`. See
 [the vendor benchmark notes](README_VENDOR_AG_BENCH.md) for the separate
 stock HCCL/ACLNN runs.
+
+## Experimental mesh launch: 4 ranks × 32 local blocks (CANN 9.1)
+
+`TD.Kernel(mesh=(4,), blocks=32, mixed=True)` binds `(rank, bx)`; a two-axis
+shape such as `mesh=(2, 2)` binds `(group, local_rank, bx)`. The caller must
+order the communicator in row-major mesh order. The coordinates describe
+placement, not physical link topology, and `bx` is a local logical block ID.
+The device launch is still one kernel per rank. A mixed block is one AIC group
+with one active AIV issuer; the other hardware AIV lane is inactive in the DSL.
+
+This opt-in `aiv_ub_mem_mesh` AOT backend exports 2–16 ranks and 1–32 local
+blocks. The launcher must check target capacity and make all remote input
+windows accessible and immutable before launch. It does not provide a
+cross-rank barrier or a network transport. The existing two-rank ABI and
+export guards are unchanged. Each block owns its Inbox slices and keeps at
+most one Get in flight. Its AIV signals a group-local flag after Wait; the
+paired AIC consumes only after that flag. AIC first computes its local tile,
+independent of the remote transfers. The fixture checks capability and
+precision, not peak performance or hardware overlap.
+
+```bash
+source /usr/local/Ascend/cann-9.1.0/set_env.sh
+out=build/p0-mesh
+PYTHONPATH=. python examples/ascend/p0_communication/ag_gemm_mesh.py --compile --output "$out"
+g++ -std=c++20 -pthread -O2 -Wall -Wextra -Werror \
+  -Isrc -I"$ASCEND_HOME_PATH/include" examples/ascend/p0_communication/ag_gemm_mesh_runner.cpp \
+  -L"$ASCEND_HOME_PATH/lib64" -Wl,--no-as-needed -lascendcl -lhccl -lhcomm -lc_sec \
+  -o "$out/ag_gemm_mesh_runner"
+
+# Pick four healthy, low-load process-visible device IDs on one host.
+# Device-list order is the mesh rank order. The runner verifies that binding.
+export HCCL_BUFFSIZE=8 HCCL_CONNECT_TIMEOUT=45 HCCL_EXEC_TIMEOUT=25
+timeout -k 5s 65s "$out/ag_gemm_mesh_runner" "$out" DEV0 DEV1 DEV2 DEV3 collective
+timeout -k 5s 65s "$out/ag_gemm_mesh_runner" "$out" DEV0 DEV1 DEV2 DEV3 gemm
+```
+
+The `collective` mode uses only stock HCCL. The `gemm` mode first runs the
+independent 2×2 logical-grid copy probe; it does not proceed on a mismatch.
+Run `copy` for only that probe. Every rank checks 32 tagged slices in the copy
+probe and, for GEMM, all 1,048,576 output elements against a CPU dot-product
+reference, with an output tail canary in both cases.
