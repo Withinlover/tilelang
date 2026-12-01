@@ -18,6 +18,11 @@ __aicore__ inline void GemmConservative(__cc__ AccumT *acc, __cbuf__ InT *a,
       acc, a, b, clear, offset, unit);
 }
 
+#ifdef TL_DIST_P0_UB_MEM_MESH
+using ::tl::dist_p0_mesh::kMaxParams;
+using ::tl::dist_p0_mesh::kMaxRanks;
+using ::tl::dist_p0_mesh::Launch;
+#else
 constexpr uint32_t kMaxParams = 16;
 
 struct Window {
@@ -32,6 +37,7 @@ struct Launch {
   Window windows[kMaxParams];
 };
 static_assert(sizeof(Window) == 24 && sizeof(Launch) == 392);
+#endif
 
 struct Region {
   uint32_t index;
@@ -49,33 +55,41 @@ struct Work {
   uint64_t sequence;
 };
 
-// One AIV issuer. UB [0, 128 KiB) and EVENT_ID0 are private to this
-// restricted export (no TileLang UB allocation or VF). One in-flight work.
+// One active AIV issuer per block. UB [0, 128 KiB) and EVENT_ID0 are
+// local to that AIV and reserved by the exporter. One in-flight work.
 class Context {
 public:
+#ifdef TL_DIST_P0_UB_MEM_MESH
+  __aicore__ Context(__gm__ const Launch *launch, int32_t expected_world) : launch_(launch) {
+    Require(WorldSize() == expected_world && Rank() >= 0 && Rank() < WorldSize());
+  }
+#else
   __aicore__ explicit Context(__gm__ const Launch *launch) : launch_(launch) {}
+#endif
   __aicore__ int32_t Rank() const { return launch_->rank; }
   __aicore__ int32_t WorldSize() const { return launch_->world; }
 
   __aicore__ Work Get(Remote src, Region dst) {
     if ASC_IS_AIV {
-      Require(!pending_ && sequence_ != UINT64_MAX && WorldSize() == 2 &&
-              (Rank() == 0 || Rank() == 1) && src.peer == 1 - Rank());
+      Require(!pending_ && sequence_ != UINT64_MAX);
+#ifdef TL_DIST_P0_UB_MEM_MESH
+      Require(src.peer >= 0 && src.peer < WorldSize() && src.peer != Rank());
+#else
+      Require(WorldSize() == 2 && (Rank() == 0 || Rank() == 1) &&
+              src.peer == 1 - Rank());
+#endif
       Require(src.region.width == 4 && dst.width == 4 && src.region.count == dst.count);
-      CheckRegion(src.region, true);
-      CheckRegion(dst, false);
+      const auto src_addr = CheckRegion(src.region, src.peer);
+      const auto dst_addr = CheckRegion(dst, -1);
       bytes_ = dst.count * dst.width;
       // P0 starts with 32-byte-aligned offsets and byte lengths; the ABI
       // rejects unsupported alignment instead of rounding into adjacent data.
       Require(bytes_ <= kScratchBytes && (bytes_ & 31) == 0 &&
               ((src.region.offset * 4) & 31) == 0 && ((dst.offset * 4) & 31) == 0);
-      auto &remote = launch_->windows[src.region.index];
-      auto &local = launch_->windows[dst.index];
-      auto dst_addr = local.local + dst.offset * 4;
       pending_ = true;
       if (bytes_ != 0) {
         asc_copy_gm2ub_align(Scratch(),
-                            reinterpret_cast<__gm__ int8_t *>(remote.remote + src.region.offset * 4),
+                            reinterpret_cast<__gm__ int8_t *>(src_addr),
                             static_cast<uint32_t>(bytes_));
         set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
@@ -109,13 +123,18 @@ private:
       trap();
   }
 
-  __aicore__ void CheckRegion(Region r, bool remote) const {
+  __aicore__ uint64_t CheckRegion(Region r, int32_t peer) const {
     Require(r.index < kMaxParams && r.width == 4);
     auto &window = launch_->windows[r.index];
-    const uint64_t address = remote ? window.remote : window.local;
+#ifdef TL_DIST_P0_UB_MEM_MESH
+    const uint64_t address = peer >= 0 ? window.peer[peer] : window.local;
+#else
+    const uint64_t address = peer >= 0 ? window.remote : window.local;
+#endif
     const uint64_t capacity = window.bytes / r.width;
     Require(address != 0 && (address & 31) == 0 && r.offset <= capacity &&
             r.count <= capacity - r.offset && window.bytes <= UINT64_MAX - address);
+    return address + r.offset * r.width;
   }
 
   __aicore__ static __ubuf__ int8_t *Scratch() {
