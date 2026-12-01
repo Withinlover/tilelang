@@ -25,6 +25,8 @@ class P0Source:
     backend: str = "ain"
     blocks: int = 1
     mesh_shape: tuple[int, ...] = ()
+    remote_params: tuple[int, ...] = ()
+    mixed: bool = False
 
 
 def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, backend: str = "ain") -> P0Source:
@@ -55,16 +57,23 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
             raise ValueError("Distributed P0 AOT requires one split device kernel")
         (kernel,) = device.functions.values()
         window_params = set()
+        remote_params = set()
         unsupported = set()
 
         def visit(node):
             if not isinstance(node, tirx.Call) or not isinstance(node.op, tvm.ir.Op):
                 return
             name = node.op.name
-            if name.startswith("tl.distributed.") and name.split(".")[-1] not in {
-                "rank", "world_size", "region", "remote", "get", "wait"
-            }:
+            if name.startswith("tl.distributed.") and name.split(".")[-1] not in {"rank", "world_size", "region", "remote", "get", "wait"}:
                 unsupported.add(name)
+            if mesh and name == "tl.distributed.remote":
+                region = node.args[0]
+                for i, param in enumerate(kernel.params):
+                    if region.args[0].same_as(param):
+                        remote_params.add(i)
+                        break
+                else:
+                    raise ValueError("Mesh remote regions must use a kernel parameter")
             if name == "tl.distributed.region":
                 for i, param in enumerate(kernel.params):
                     if node.args[0].same_as(param):
@@ -98,6 +107,8 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
         backend,
         blocks,
         shape,
+        tuple(sorted(remote_params)),
+        mesh and "__mix__(1, 2)" in source,
     )
 
 

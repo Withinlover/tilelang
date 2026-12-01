@@ -436,3 +436,73 @@ healthy device using `"$out/ag_gemm_mesh_runner" "$out" DEV0 local`. This uses
 four synthetic rank roles in sequence, with separate device-local GM windows
 in place of peer memory. It tests actual block execution and precision,
 not HCCL, inter-device DMA, or communication/computation overlap.
+
+## Python Host runtime spike (standalone CANN 9.1 UB_MEM)
+
+The same copy and 4×28 GEMM device kernels can run from Python without an
+operator-specific C++ executable. The only native component is a shared ABI
+shim for typed HCCL channel discovery and the device launch record; it uses
+the same channel setup as the original C++ reference runner.
+
+Build from the checkout with an existing TileLang dev installation:
+
+```bash
+source /usr/local/Ascend/cann-9.1.0/set_env.sh
+out=build/p0-mesh-python
+mkdir -p "$out"
+g++ -std=c++17 -shared -fPIC -O2 -Wall -Wextra -Werror \
+  -Isrc -I"$ASCEND_HOME_PATH/include" tilelang/ascend/distributed/_mesh_native.cpp \
+  -L"$ASCEND_HOME_PATH/lib64" -lhccl -lhcomm -lascendcl -lc_sec -Wl,-z,defs \
+  -o "$out/libtilelang_mesh_host.so"
+PYTHONPATH=. python examples/ascend/p0_communication/ag_gemm_mesh_python.py --build --output "$out"
+export HCCL_BUFFSIZE=8 HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=30
+for case in copy gemm28; do
+  PYTHONPATH=. timeout -k 5s 145s python examples/ascend/p0_communication/ag_gemm_mesh_python.py \
+    --output "$out" --library "$out/libtilelang_mesh_host.so" \
+    --devices DEV0 DEV1 DEV2 DEV3 --case "$case" || break
+done
+```
+
+Use four healthy, low-load, process-visible devices on one host. The copy
+case uses a logical (2, 2) mesh and checks a nonzero offset inside the peer
+windows; the GEMM case uses (4,) with 28 mixed groups and checks every output.
+Python callers can use:
+
+```python
+from tilelang.ascend import distributed as dist
+
+kernel = dist.load_mesh("gemm28.aibin")  # or dist.compile_mesh(prim_func)
+mesh = dist.init_mesh([0, 1, 2, 3], kernel.mesh_shape, library="libtilelang_mesh_host.so")
+try:
+    a = dist.alloc_window((2048, 128), "float32", mesh=mesh)
+    w = dist.alloc_local((128, 128), "float32", mesh=mesh)
+    inbox = dist.alloc_local((6144, 128), "float32", mesh=mesh)
+    out = dist.alloc_local((8192, 128), "float32", mesh=mesh)
+    for rank in range(4):
+        a.copy_from(rank, inputs[rank])
+        w.copy_from(rank, weights[rank])
+    dist.wait(dist.launch(kernel, a, w, inbox, out, mesh=mesh))
+    result = out.numpy(0)
+finally:
+    dist.finalize(mesh=mesh)
+```
+
+- Build emits a trusted AOT bundle (.aibin and its .aibin.json manifest).
+  Pass arguments in original DSL order; the launcher handles permutation
+  and selects remotely read parameters from compiler metadata.
+- Window allocations reserve the same aligned offset on all ranks in the
+  HCCL arena; rank-local buffers use ACL allocations. Copy helpers use
+  contiguous CPU NumPy arrays and complete synchronously. This spike owns
+  ACL for the process and cannot be mixed with an initialized framework or
+  a legacy dist world; framework-tensor interop and torchrun are not implemented.
+- The launcher prepares all records before submission, submits every rank,
+  then returns a work token. A single request can be outstanding. Buffer
+  access, release or reuse is rejected until the entire mesh completes.
+  dist.host.barrier(mesh=mesh) is a synchronous rendezvous of the runtime's
+  private streams, not a call to HcclBarrier. No HCCL collective is used in
+  either kernel case. This is a correctness spike, not a performance baseline.
+
+950PR smoke result on CANN 9.1.0, devices 0–3: the Python copy and GEMM
+processes both exited successfully. All four ranks matched the peer copy
+reference and the GEMM output matched all 1,048,576 FP32 elements on each
+rank. Both device binaries had the same SHA256 as the C++ runner experiment.

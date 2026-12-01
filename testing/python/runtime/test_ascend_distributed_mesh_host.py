@@ -1,0 +1,186 @@
+import ctypes as C
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from tilelang.ascend import distributed as dist
+from tilelang.ascend.distributed import _mesh as m
+
+
+class Fake:
+    record_size = 2312
+
+    def __init__(self):
+        self.calls = []
+        self.dev = None
+        self.ptr = 9000
+        self.fail_sync = False
+
+    def init(self, _):
+        self.calls.append("init")
+
+    def finalize(self):
+        self.calls.append("finalize")
+
+    def physical(self, dev, out):
+        out._obj.value = dev + 100
+
+    def device(self, dev):
+        self.dev = dev
+
+    def comm_init(self, size, devices, comms):
+        for i in range(size):
+            comms[i] = i + 1
+
+    def rank(self, comm, out):
+        out._obj.value = comm - 1
+
+    def size(self, comm, out):
+        out._obj.value = 2
+
+    def capacity(self, dev, kind, out):
+        out._obj.value = {102: 28, 201: 56}[kind]
+
+    def _allocate(self, out):
+        self.ptr += 32
+        out._obj.value = self.ptr
+
+    def stream(self, out):
+        self._allocate(out)
+
+    def alloc(self, out, nbytes, mode):
+        self._allocate(out)
+
+    def windows(self, comm, rank, size):
+        return (1024 if rank == 0 else 2048), 128, ((0, 2048) if rank == 0 else (1024, 0))
+
+    def write_record(self, record, rank, size, count, addresses, sizes, peers):
+        self.calls.append(("record", rank, tuple(addresses), tuple(sizes), tuple(peers)))
+
+    def load(self, blob, size, opts, out):
+        self._allocate(out)
+
+    def function(self, bin_, name, out):
+        self._allocate(out)
+
+    def submit(self, fn, blocks, stream, cfg, args, nbytes, placeholders, count):
+        assert nbytes == len(args) * C.sizeof(C.c_void_p)
+        self.calls.append(("submit", self.dev, tuple(args)))
+
+    def sync(self, stream, timeout):
+        self.calls.append(("sync", self.dev))
+        if self.fail_sync:
+            raise RuntimeError("stream timeout")
+
+    def copy(self, dst, maxbytes, src, nbytes, mode):
+        assert maxbytes == nbytes
+
+    def free(self, ptr):
+        self.calls.append(("free", self.dev, ptr))
+
+    def unload(self, ptr):
+        self.calls.append(("unload", self.dev, ptr))
+
+    def destroy_stream(self, ptr):
+        self.calls.append(("destroy", self.dev, ptr))
+
+    def comm_destroy(self, ptr):
+        self.calls.append(("comm_destroy", self.dev, ptr))
+
+
+@pytest.fixture
+def live(monkeypatch):
+    fake = Fake()
+    monkeypatch.setattr(m, "_Native", lambda _: fake)
+    mesh = dist.init_mesh([2, 0], (2,), library="fake")
+    try:
+        yield mesh, fake
+    finally:
+        fake.fail_sync = False
+        dist.finalize(mesh=mesh)
+
+
+def kernel():
+    return m.MeshKernel(
+        "probe",
+        (2,),
+        28,
+        ("out", "source"),
+        (0, 1),
+        b"test",
+        (("source", (8,), "int32"), ("out", (8,), "int32")),
+        frozenset({"source"}),
+        True,
+    )
+
+
+def test_window_address_and_real_device_parameter_order(live):
+    mesh, fake = live
+    pad = dist.alloc_window((8,), "int32", mesh=mesh)
+    data = dist.alloc_window((8,), "int32", mesh=mesh)
+    out = dist.alloc_local((8,), "int32", mesh=mesh)
+    for rank in range(2):
+        data.copy_from(rank, np.zeros(8, np.int32))
+    request = dist.launch(kernel(), data, out, mesh=mesh)
+    records = [c for c in fake.calls if isinstance(c, tuple) and c[0] == "record"]
+    assert records == [
+        ("record", 0, (out._pointers[0], 1056), (32, 32), (0, 0, 0, 2080)),
+        ("record", 1, (out._pointers[1], 2080), (32, 32), (0, 0, 1056, 0)),
+    ]
+    submit = [c for c in fake.calls if isinstance(c, tuple) and c[0] == "submit"]
+    assert [(c[1], c[2][:2]) for c in submit] == [(2, (out._pointers[0], 1056)), (0, (out._pointers[1], 2080))]
+    assert not any(isinstance(c, tuple) and c[0] == "sync" for c in fake.calls)
+    with pytest.raises(RuntimeError, match="Wait"):
+        data.copy_from(0, np.zeros(8, np.int32))
+    with pytest.raises(RuntimeError, match="Wait"):
+        dist.close(data)
+    dist.wait(request)
+    dist.wait(request)
+    assert fake.calls[-2:] == [("sync", 2), ("sync", 0)]
+    dist.close(pad)
+    assert dist.alloc_window((8,), "int32", mesh=mesh)._offset == 0
+
+
+def test_preflight_refusals(live):
+    mesh, fake = live
+    a = dist.alloc_window((8,), "int32", mesh=mesh)
+    local = dist.alloc_local((8,), "int32", mesh=mesh)
+    with pytest.raises(ValueError, match="remote input"):
+        dist.launch(kernel(), local, a, mesh=mesh)
+    with pytest.raises(ValueError, match="Aliased"):
+        dist.launch(kernel(), a, a, mesh=mesh)
+    with pytest.raises(ValueError, match="capacity"):
+        dist.launch(replace(kernel(), blocks=32), a, local, mesh=mesh)
+    with pytest.raises(ValueError, match="shape"):
+        dist.launch(replace(kernel(), mesh_shape=(1, 2)), a, local, mesh=mesh)
+    with pytest.raises(MemoryError):
+        dist.alloc_window((128,), "int32", mesh=mesh)
+    dist.close(a)
+    with pytest.raises(ValueError, match="live allocation"):
+        dist.launch(kernel(), a, local, mesh=mesh)
+    assert not any(isinstance(c, tuple) and c[0] == "submit" for c in fake.calls)
+
+
+def test_timeout_does_not_release_live_windows(live):
+    mesh, fake = live
+    a = dist.alloc_window((8,), "int32", mesh=mesh)
+    out = dist.alloc_local((8,), "int32", mesh=mesh)
+    work = dist.launch(kernel(), a, out, mesh=mesh)
+    fake.fail_sync = True
+    with pytest.raises(RuntimeError, match="stream timeout"):
+        dist.wait(work)
+    with pytest.raises(RuntimeError, match="stream timeout"):
+        dist.finalize(mesh=mesh)
+    assert not any(isinstance(c, tuple) and c[0] in {"free", "unload", "comm_destroy"} for c in fake.calls)
+    fake.fail_sync = False
+    dist.finalize(mesh=mesh)
+    assert fake.calls[-1] == "finalize"
+
+
+def test_manifest_rejects_mixed_pair(tmp_path):
+    binary = tmp_path / "test.aibin"
+    binary.write_bytes(b"modified")
+    binary.with_suffix(".aibin.json").write_text('{"version": 1, "backend": "aiv_ub_mem_mesh", "binary_sha256": "bad"}')
+    with pytest.raises(ValueError, match="digest mismatch"):
+        dist.load_mesh(binary)

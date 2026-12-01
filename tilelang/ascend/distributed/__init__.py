@@ -1,8 +1,8 @@
 """Host facade for the Ascend P0 spike; import as dist.
 
-The launcher owns device selection, root-info distribution, cross-stream event
-dependencies, and a non-owning NPU tensor importer. There is one world per
-process. No device communication is implemented by this module.
+The legacy API binds one rank per process. The standalone mesh API owns a
+single-host set of ranks and private streams. The two modes are exclusive.
+Device-side Get/Wait remain part of the compiled kernel, not this module.
 """
 
 from __future__ import annotations
@@ -13,8 +13,23 @@ from threading import RLock
 from collections.abc import Callable
 
 from ._hccl import ROOT_INFO_BYTES, Hccl
+from ._mesh import MeshBuffer, MeshWork, compile_mesh, finalize_mesh, init_mesh as _init_mesh, load_mesh, require_no_standalone_mesh
 
-__all__ = ["configure_hccl", "init", "alloc_window", "alloc_signal", "close", "finalize", "host", "wait"]
+__all__ = [
+    "configure_hccl",
+    "init",
+    "alloc_window",
+    "alloc_signal",
+    "close",
+    "finalize",
+    "host",
+    "wait",
+    "init_mesh",
+    "compile_mesh",
+    "load_mesh",
+    "alloc_local",
+    "launch",
+]
 
 _lock = RLock()
 _launch = None
@@ -93,10 +108,19 @@ def _stream_on_device(stream, device):
     return _stream_handle(stream)
 
 
+def init_mesh(devices, mesh_shape, *, library):
+    """Initialize the opt-in standalone CANN 9.1 UB_MEM backend."""
+    with _lock:
+        if _world is not None:
+            raise RuntimeError("Finalize the active legacy world before initializing a standalone mesh")
+        return _init_mesh(devices, mesh_shape, library=library)
+
+
 def init(*, stream=None):
     """Bind a single logical world and an actual current-device stream."""
     global _world, _generation
     with _lock:
+        require_no_standalone_mesh()
         if _world is not None:
             raise RuntimeError("A distributed world is already active")
         if _launch is None:
@@ -163,9 +187,21 @@ def _allocate(shape, dtype, *, signal):
         return tensor
 
 
-def alloc_window(shape, dtype):
-    """Allocate a symmetric data window. Each rank calls in matching order."""
+def alloc_window(shape, dtype, *, mesh=None):
+    """Allocate a peer-visible window. Legacy callers allocate in matching rank order."""
+    if mesh is not None:
+        return mesh._buffer(shape, dtype, shared=True)
     return _allocate(shape, dtype, signal=False)
+
+
+def alloc_local(shape, dtype, *, mesh):
+    """Allocate rank-local buffers on all devices in a standalone mesh."""
+    return mesh._buffer(shape, dtype, shared=False)
+
+
+def launch(kernel, *args, mesh):
+    """Enqueue one AOT kernel per rank and return a whole-mesh work token."""
+    return mesh._launch(kernel, args)
 
 
 def alloc_signal(shape):
@@ -175,8 +211,19 @@ def alloc_signal(shape):
 
 class _Host:
     @staticmethod
-    def barrier(*, stream=None):
-        """Enqueue an HCCL barrier, followed by a completion event on this stream."""
+    def barrier(*, stream=None, mesh=None):
+        """Enqueue a legacy HCCL barrier or drain all private streams of a standalone mesh."""
+        if mesh is not None:
+            if stream is not None:
+                raise ValueError("Standalone mesh uses its own streams")
+            with mesh._lock:
+                mesh._require()
+                work = mesh._work
+                if work is not None:
+                    mesh._wait(work)
+                else:
+                    mesh._sync()
+                return MeshWork(mesh, _done=True)
         with _lock:
             world = _active()
             stream = world.stream if stream is None else stream
@@ -206,8 +253,10 @@ def _complete(world, work):
 
 def wait(work):
     """Observe this generation's exact saved completion (or failure)."""
+    if isinstance(work, MeshWork):
+        return work._mesh._wait(work)
     if not isinstance(work, HostWork):
-        raise TypeError("Expected HostWork from dist.host.barrier")
+        raise TypeError("Expected a work token from dist.host.barrier or dist.launch")
     with _lock:
         world = _active()
         if work.generation != world.generation:
@@ -227,6 +276,8 @@ def close(resource):
     The caller must already have fenced other streams and remote consumers.
     A slice is not a closeable resource, and all of its aliases become invalid.
     """
+    if isinstance(resource, MeshBuffer):
+        return resource._mesh._close_buffer(resource)
     with _lock:
         world = _active()
         entry = world.resources.get(id(resource))
@@ -237,9 +288,11 @@ def close(resource):
         del world.resources[id(resource)]
 
 
-def finalize():
+def finalize(*, mesh=None):
     """Drain local work, free owned windows, and destroy an owned communicator."""
     global _world
+    if mesh is not None:
+        return finalize_mesh(mesh)
     with _lock:
         world = _active()
         _drain(world)
