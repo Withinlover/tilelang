@@ -16,52 +16,59 @@ M = BLOCKS * ROWS
 
 
 def make_ag_gemm_mesh(*, blocks=BLOCKS):
-    m = blocks * ROWS
+    waves = (BLOCKS + blocks - 1) // blocks
 
     @T.prim_func
     def ag_gemm_mesh(
-        A: T.Tensor((m, K), "float32"),
+        A: T.Tensor((M, K), "float32"),
         W: T.Tensor((N, K), "float32"),
-        Inbox: T.Tensor(((RANKS - 1) * m, K), "float32"),
-        Out: T.Tensor((RANKS * m, N), "float32"),
+        Inbox: T.Tensor(((RANKS - 1) * M, K), "float32"),
+        Out: T.Tensor((RANKS * M, N), "float32"),
     ):
         with TD.Kernel(mesh=(RANKS,), blocks=blocks, mixed=True) as (rank, bx):
-            row = bx * ROWS
             with T.Cube():
                 a_l1 = T.alloc_l1((ROWS, K), "float32")
                 w_l1 = T.alloc_l1((N, K), "float32")
                 acc = T.alloc_l0c((ROWS, N), "float32")
                 T.set_hf32_mode(None)
                 T.copy(W, w_l1)
-                T.copy(A[row : row + ROWS, :], a_l1)
-                T.ascend_pipe_barrier("PIPE_ALL")
-                T.gemm(a_l1, w_l1, acc, transpose_B=True, clear_accum=True)
-                T.ascend_pipe_barrier("PIPE_ALL")
-                T.copy(acc, Out[rank * m + row, 0])
-                T.ascend_pipe_barrier("PIPE_ALL")
+                for wave in T.serial(waves):
+                    tile = wave * blocks + bx
+                    if tile < BLOCKS:
+                        row = tile * ROWS
+                        T.copy(A[row : row + ROWS, :], a_l1)
+                        T.ascend_pipe_barrier("PIPE_ALL")
+                        T.gemm(a_l1, w_l1, acc, transpose_B=True, clear_accum=True)
+                        T.ascend_pipe_barrier("PIPE_ALL")
+                        T.copy(acc, Out[rank * M + row, 0])
+                        T.ascend_pipe_barrier("PIPE_ALL")
 
-                for i in T.serial(RANKS - 1):
-                    peer = (rank + i + 1) % RANKS
-                    slot = i * m + row
-                    # Flags are local to this AIC/AIV group; one generation
-                    # per flag. No block reads another block's Inbox slots.
-                    T.ascend_cross_core_wait_flag(4, "PIPE_S", i + 2)
-                    T.copy(Inbox[slot : slot + ROWS, :], a_l1)
-                    T.ascend_pipe_barrier("PIPE_ALL")
-                    T.gemm(a_l1, w_l1, acc, transpose_B=True, clear_accum=True)
-                    T.ascend_pipe_barrier("PIPE_ALL")
-                    T.copy(acc, Out[peer * m + row, 0])
-                    T.ascend_pipe_barrier("PIPE_ALL")
+                        for i in T.serial(RANKS - 1):
+                            peer = (rank + i + 1) % RANKS
+                            slot = i * M + row
+                            # Flags are local to this AIC/AIV group; one generation
+                            # per flag. No block reads another block's Inbox slots.
+                            T.ascend_cross_core_wait_flag(4, "PIPE_S", wave * (RANKS - 1) + i + 2)
+                            T.copy(Inbox[slot : slot + ROWS, :], a_l1)
+                            T.ascend_pipe_barrier("PIPE_ALL")
+                            T.gemm(a_l1, w_l1, acc, transpose_B=True, clear_accum=True)
+                            T.ascend_pipe_barrier("PIPE_ALL")
+                            T.copy(acc, Out[peer * M + row, 0])
+                            T.ascend_pipe_barrier("PIPE_ALL")
 
             with T.Vector(1):
-                for i in T.serial(RANKS - 1):
-                    peer = (rank + i + 1) % RANKS
-                    slot = i * m + row
-                    req = TD.get(TD.remote(A[row : row + ROWS, :], peer=peer), Inbox[slot : slot + ROWS, :])
-                    TD.wait(req)
-                    T.ascend_cross_core_set_flag(4, "PIPE_MTE3", i + 2)
+                for wave in T.serial(waves):
+                    tile = wave * blocks + bx
+                    if tile < BLOCKS:
+                        row = tile * ROWS
+                        for i in T.serial(RANKS - 1):
+                            peer = (rank + i + 1) % RANKS
+                            slot = i * M + row
+                            req = TD.get(TD.remote(A[row : row + ROWS, :], peer=peer), Inbox[slot : slot + ROWS, :])
+                            TD.wait(req)
+                            T.ascend_cross_core_set_flag(4, "PIPE_MTE3", wave * (RANKS - 1) + i + 2)
 
-    return ag_gemm_mesh
+    return ag_gemm_mesh if blocks == BLOCKS else ag_gemm_mesh.with_attr("global_symbol", f"ag_gemm_mesh_{blocks}")
 
 
 @T.prim_func
@@ -79,12 +86,12 @@ def main():
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     cases = (
-        (mesh_copy, ("A", "Out"), (2, 2)),
-        (make_ag_gemm_mesh(), ("A", "Inbox", "Out", "W"), (RANKS,)),
+        (mesh_copy, ("A", "Out"), (2, 2), BLOCKS),
+        *((make_ag_gemm_mesh(blocks=b), ("A", "Inbox", "Out", "W"), (RANKS,), b) for b in (BLOCKS, 28)),
     )
-    for func, params, shape in cases:
+    for func, params, shape, blocks in cases:
         artifact = export_source(func, backend="aiv_ub_mem_mesh")
-        if (artifact.device_params, artifact.blocks, artifact.mesh_shape) != (params, BLOCKS, shape):
+        if (artifact.device_params, artifact.blocks, artifact.mesh_shape) != (params, blocks, shape):
             raise RuntimeError(f"Runner ABI does not match {artifact.symbol}")
         metadata = asdict(artifact)
         stem = args.output / artifact.symbol

@@ -60,8 +60,8 @@ struct Kernel {
     CHECK(aclrtBinaryGetFunction(bin, name, &fn));
   }
   ~Kernel() { if (bin) aclrtBinaryUnLoad(bin); }
-  template<size_t S> void launch(aclrtStream stream, std::array<void *, S> args) {
-    CHECK(aclrtLaunchKernelWithHostArgs(fn, Blocks, stream, nullptr, args.data(), sizeof(args), nullptr, 0));
+  template<size_t S> void launch(aclrtStream stream, int blocks, std::array<void *, S> args) {
+    CHECK(aclrtLaunchKernelWithHostArgs(fn, blocks, stream, nullptr, args.data(), sizeof(args), nullptr, 0));
     CHECK(aclrtSynchronizeStreamWithTimeout(stream, 10000));
   }
 };
@@ -162,7 +162,7 @@ void copy_probe(aclrtStream stream, const std::string &dir, Launch launch, std::
   h2d(record.ptr, &launch, sizeof(launch));
   Kernel kernel(dir, "mesh_copy_kernel");
   barrier.arrive_and_wait();
-  kernel.launch(stream, std::array<void *, 3>{local, out.ptr, record.ptr});
+  kernel.launch(stream, Blocks, std::array<void *, 3>{local, out.ptr, record.ptr});
   d2h(output.data(), out.ptr, sizeof(output));
   for (int i = 0; i < S; ++i) require(output[i] == 100000 * (peer + 1) + i, "mesh copy payload mismatch");
   for (size_t i = S; i < output.size(); ++i) require(output[i] == Sentinel, "mesh copy canary overwritten");
@@ -182,7 +182,7 @@ float w_value(int rank, int col, int k) {
 }
 
 void ag_gemm(aclrtStream stream, const std::string &dir, Launch launch, std::barrier<> &barrier,
-             bool local_only = false) {
+             int blocks, bool local_only = false) {
   const int rank = launch.rank;
   const size_t InboxBytes = (R - 1) * InputBytes;
   constexpr size_t S = R * M * N;
@@ -203,9 +203,9 @@ void ag_gemm(aclrtStream stream, const std::string &dir, Launch launch, std::bar
   h2d(out.ptr, output.data(), output.size() * sizeof(float));
   launch.windows[1] = {reinterpret_cast<uint64_t>(inbox.ptr), InboxBytes, {}};
   h2d(record.ptr, &launch, sizeof(launch));
-  Kernel kernel(dir, "ag_gemm_mesh_kernel");
+  Kernel kernel(dir, blocks == Blocks ? "ag_gemm_mesh_kernel" : "ag_gemm_mesh_28_kernel");
   barrier.arrive_and_wait();
-  kernel.launch(stream, std::array<void *, 5>{local, inbox.ptr, out.ptr, w.ptr, record.ptr});
+  kernel.launch(stream, blocks, std::array<void *, 5>{local, inbox.ptr, out.ptr, w.ptr, record.ptr});
   d2h(output.data(), out.ptr, output.size() * sizeof(float));
   for (int src = 0; src < R; ++src)
     for (int r = 0; r < M; ++r)
@@ -220,23 +220,25 @@ void ag_gemm(aclrtStream stream, const std::string &dir, Launch launch, std::bar
         }
       }
   for (size_t i = S; i < output.size(); ++i) require(output[i] == Canary, "GEMM canary overwritten");
-  std::printf("rank=%d AllGather + GEMM PASS (%zu exact FP32 elements, 32 mixed blocks)\n", rank, S);
+  std::printf("rank=%d AllGather + GEMM PASS (%zu exact FP32 elements, %d mixed blocks, 32 logical tiles per shard)\n", rank, S, blocks);
   barrier.arrive_and_wait();
 }
-void check_capacity(int device, int rank, bool mixed) {
+int check_capacity(int device, int rank, bool mixed) {
   int64_t cube{}, vector{};
   CHECK(aclrtGetDeviceInfo(device, ACL_DEV_ATTR_CUBE_CORE_NUM, &cube));
   CHECK(aclrtGetDeviceInfo(device, ACL_DEV_ATTR_VECTOR_CORE_NUM, &vector));
   std::printf("rank=%d capacity: AIC=%lld AIV=%lld\n", rank,
               static_cast<long long>(cube), static_cast<long long>(vector));
-  require(vector >= Blocks && (!mixed || (cube >= Blocks && vector >= 2 * Blocks)),
-          "device does not have capacity for the requested block geometry");
+  require(vector >= Blocks, "device cannot launch the 32-block AIV probe");
+  if (!mixed || (cube >= Blocks && vector >= 2 * Blocks)) return Blocks;
+  require(cube >= 28 && vector >= 56, "device cannot launch the 28-block mixed kernel");
+  return 28;
 }
 
 void local_probe(const std::string &dir, int device) {
   CHECK(aclInit(nullptr));
   CHECK(aclrtSetDevice(device));
-  check_capacity(device, 0, true);
+  const int blocks = check_capacity(device, 0, true);
   aclrtStream stream{};
   CHECK(aclrtCreateStream(&stream));
   std::barrier barrier(1);
@@ -246,7 +248,7 @@ void local_probe(const std::string &dir, int device) {
     launch.rank = rank;
     launch.world = R;
     copy_probe(stream, dir, launch, barrier, true);
-    ag_gemm(stream, dir, launch, barrier, true);
+    ag_gemm(stream, dir, launch, barrier, blocks, true);
   }
   CHECK(aclrtDestroyStream(stream));
   CHECK(aclFinalize());
@@ -280,10 +282,16 @@ int main(int argc, char **argv) {
     std::puts("4-rank HCCL InitAll PASS");
     std::barrier barrier(R);
     std::array<std::thread, R> workers;
+    std::array<int, R> block_limits{};
     for (int rank = 0; rank < R; ++rank) workers[rank] = std::thread([&, rank] {
       try {
         CHECK(aclrtSetDevice(devices[rank]));
-        if (mode != "collective") check_capacity(devices[rank], rank, mode == "gemm");
+        int blocks = Blocks;
+        if (mode != "collective") {
+          block_limits[rank] = check_capacity(devices[rank], rank, mode == "gemm");
+          barrier.arrive_and_wait();
+          blocks = *std::min_element(block_limits.begin(), block_limits.end());
+        }
         uint32_t actual_rank{}, actual_size{};
         CHECK(HcclGetRankId(comms[rank], &actual_rank));
         CHECK(HcclGetRankSize(comms[rank], &actual_size));
@@ -306,7 +314,7 @@ int main(int argc, char **argv) {
           auto launch = source_windows(comms[rank], rank);
           std::printf("rank=%d UB_MEM windows ready for all peers\n", rank);
           copy_probe(stream, dir, launch, barrier);
-          if (mode == "gemm") ag_gemm(stream, dir, launch, barrier);
+          if (mode == "gemm") ag_gemm(stream, dir, launch, barrier, blocks);
         }
         CHECK(aclrtDestroyStream(stream));
       } catch (const std::exception &e) {

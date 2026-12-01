@@ -400,6 +400,13 @@ paired AIC consumes only after that flag. AIC first computes its local tile,
 independent of the remote transfers. The fixture checks capability and
 precision, not peak performance or hardware overlap.
 
+GEMM processes **32 logical tiles per source shard**. The launcher queries
+each device, selects 32 mixed blocks only when all ranks expose at least
+32 AIC / 64 AIV, and otherwise uses the tested 28-block geometry (at least
+28 AIC / 56 AIV) on all ranks. On the 28-group variant, blocks 0–3 also
+process tiles 28–31 using a second set of local ready flags. The pure AIV
+copy probe always launches exactly 32 blocks.
+
 ```bash
 source /usr/local/Ascend/cann-9.1.0/set_env.sh
 out=build/p0-mesh
@@ -425,5 +432,5 @@ reference, with an output tail canary in both cases.
 If the four-rank setup fails before launch, run the same binaries on one
 healthy device using `"$out/ag_gemm_mesh_runner" "$out" DEV0 local`. This uses
 four synthetic rank roles in sequence, with separate device-local GM windows
-in place of peer memory. It tests actual 32-block execution and precision,
+in place of peer memory. It tests actual block execution and precision,
 not HCCL, inter-device DMA, or communication/computation overlap.

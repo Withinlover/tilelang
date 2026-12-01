@@ -77,15 +77,19 @@ def test_rejects_invalid_export(cases):
         export_source(legacy, backend="aiv_ub_mem")
 
 
-@pytest.mark.parametrize("variant", ["copy", "gemm"])
+@pytest.mark.parametrize("variant", ["copy", "gemm", "gemm28"])
 def test_real_cann91_mesh_aibin(cases, tmp_path, variant):
     home = bisheng.get_cann_home()
     if not home or not bisheng.get_cann_version(home).startswith("9.1.0"):
         pytest.skip("Requires the installed CANN 9.1.0 SDK")
-    func = cases["mesh_copy"] if variant == "copy" else cases["make_ag_gemm_mesh"]()
+    func = cases["mesh_copy"] if variant == "copy" else cases["make_ag_gemm_mesh"](blocks=28 if variant == "gemm28" else 32)
     artifact = export_source(func, backend=BACKEND)
     path = tmp_path / "mesh.aibin"
     compile_device(artifact, path_target=path)
+    assert artifact.blocks == (28 if variant == "gemm28" else 32)
+    if variant == "gemm28":
+        assert artifact.symbol == "ag_gemm_mesh_28_kernel"
+        assert "wave" in artifact.source
     data = path.read_bytes()
     assert data[:4] == b"\x7fELF"
     assert data[16:18] == b"\x02\x00"
