@@ -154,6 +154,7 @@ def test_real_cann92_compiles_and_links(fixtures, fixture, tmp_path):
     path = tmp_path / "device.aibin"
     binary = compile_device(kernel, path_target=path)
     assert binary[:4] == b"\x7fELF"
+    assert binary[16:18] == b"\x02\x00"  # ET_EXEC, not an unlinked CCE object
     sections = subprocess.check_output(["readelf", "-SW", path], text=True)
     assert ".text" in sections and ".ascend.meta" in sections
     suffixes = ("_mix_aic", "_mix_aiv") if fixture.startswith("ag_gemm") else ("",)
@@ -214,7 +215,9 @@ def test_real_cann91_pull_compiles_and_links(fixtures, tmp_path, variant):
     else:
         kernel = _pull_910_pair(fixtures)[variant == "serial"]
     path = tmp_path / "device.aibin"
-    assert compile_device(kernel, path_target=path)[:4] == b"\x7fELF"
+    binary = compile_device(kernel, path_target=path)
+    assert binary[:4] == b"\x7fELF"
+    assert binary[16:18] == b"\x02\x00"  # ET_EXEC, not an unlinked CCE object
     sections = subprocess.check_output(["readelf", "-SW", path], text=True)
     assert ".ascend.meta" in sections
     suffixes = ("",) if variant == "copy" else ("_mix_aic", "_mix_aiv")
