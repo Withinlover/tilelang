@@ -21,7 +21,8 @@ public:
 
   void Init(bool output_ssa);
   // Only the native source exporter may enable the AOT ABI.
-  void EnableDistributedP0(bool allow_relaxed) {
+  void EnableDistributedP0(bool allow_relaxed, int mesh_world) {
+    distributed_mesh_world_ = mesh_world;
     enable_distributed_p0_ = true;
     allow_relaxed_p0_ = allow_relaxed;
   }
@@ -118,6 +119,7 @@ private:
   VFMode vf_mode_{VFMode::kNone};
 
   bool enable_distributed_p0_{false};
+  int distributed_mesh_world_{0};
   bool allow_relaxed_p0_{false};
   bool has_distributed_p0_{false};
   bool inside_p0_vector_{false};

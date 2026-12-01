@@ -1,6 +1,7 @@
 """Ascend950 distributed P0 AOT export, separate from the ordinary JIT ABI."""
 
 from dataclasses import dataclass
+from math import prod
 from pathlib import Path
 
 import tvm
@@ -22,6 +23,8 @@ class P0Source:
     window_params: tuple[int, ...]
     relaxed_polling: bool
     backend: str = "ain"
+    blocks: int = 1
+    mesh_shape: tuple[int, ...] = ()
 
 
 def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, backend: str = "ain") -> P0Source:
@@ -32,10 +35,18 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
     """
     if not isinstance(func, tirx.PrimFunc) or not has_distributed_calls(func):
         raise ValueError("Expected one distributed P0 PrimFunc")
-    if backend not in {"ain", "aiv_ub_mem"}:
+    ub_mem = backend in {"aiv_ub_mem", "aiv_ub_mem_mesh"}
+    mesh = backend == "aiv_ub_mem_mesh"
+    if not ub_mem and backend != "ain":
         raise ValueError(f"Unknown P0 backend: {backend}")
-    if backend == "aiv_ub_mem" and allow_relaxed_polling:
+    if ub_mem and allow_relaxed_polling:
         raise ValueError("CANN 9.1 AIV UB_MEM P0 is Pull-only")
+    shape = tuple(int(v) for v in (func.attrs.get("tl.distributed.mesh_shape", ()) if func.attrs else ()))
+    if mesh:
+        if not shape or len(shape) > 2 or any(v < 1 for v in shape) or not 2 <= prod(shape) <= 16:
+            raise ValueError("Mesh export requires TD.Kernel with 2 to 16 ranks")
+    elif shape:
+        raise ValueError("TD.Kernel requires backend='aiv_ub_mem_mesh'")
     context = create_backend_context("ascend", None, "auto")
     with context.target:
         _, device, _, _, _ = lower_to_host_device_ir(func, context)
@@ -61,15 +72,22 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
                         break
 
         tirx.stmt_functor.post_order_visit(kernel.body, visit)
-        if backend == "aiv_ub_mem" and unsupported:
+        if ub_mem and unsupported:
             raise ValueError(f"CANN 9.1 AIV UB_MEM P0 is Pull-only; unsupported: {sorted(unsupported)}")
-        build = tvm.get_global_func("target.source.tilelang_ascend_distributed_p0")
-        source = str(build(device, allow_relaxed_polling))
-        if backend == "aiv_ub_mem":
+        blocks = 1
+        if mesh:
+            build = tvm.get_global_func("target.source.tilelang_ascend_distributed_mesh")
+            source = str(build(device, prod(shape)))
+            blocks = int(kernel.attrs["thread_extent"]["blockIdx.x"])
+        else:
+            build = tvm.get_global_func("target.source.tilelang_ascend_distributed_p0")
+            source = str(build(device, allow_relaxed_polling))
+        if ub_mem:
             include = "<tl_templates/ascend/distributed_p0.h>"
             if source.count(include) != 1:
                 raise RuntimeError("Cannot select the AIV UB_MEM launch ABI")
-            source = source.replace(include, "<tl_templates/ascend/distributed_p0_aiv_ub_mem.h>")
+            header = "distributed_mesh_abi" if mesh else "distributed_p0_aiv_ub_mem"
+            source = source.replace(include, f"<tl_templates/ascend/{header}.h>")
             source = source.replace("ascend_gemm_l1<", "tl::dist_p0::GemmConservative<")
     return P0Source(
         source,
@@ -78,6 +96,8 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
         tuple(sorted(window_params)),
         "tl_p0_context.PollRelaxed(" in source,
         backend,
+        blocks,
+        shape,
     )
 
 
@@ -88,7 +108,7 @@ def compile_device(artifact: P0Source, *, path_target=None) -> bytearray:
     headers = sdk / "asc" / "include"
     ain = headers / "comm_api" / "aicore"
     version = bisheng.get_cann_version(home)
-    if artifact.backend == "aiv_ub_mem":
+    if artifact.backend in {"aiv_ub_mem", "aiv_ub_mem_mesh"}:
         if not home or not (version == "9.1.0" or version.startswith("9.1.0.")):
             raise RuntimeError("AIV UB_MEM P0 requires the CANN 9.1.0 SDK")
     elif artifact.backend == "ain":

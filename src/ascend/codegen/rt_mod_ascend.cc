@@ -21,12 +21,13 @@ namespace codegen {
 
 namespace {
 
-std::string AscendCodeGen(IRModule mod, bool p0 = false, bool relaxed = false) {
+std::string AscendCodeGen(IRModule mod, bool p0 = false, bool relaxed = false,
+                          int mesh_world = 0) {
   bool output_ssa = false;
   CodeGenTileLangAscend cg;
   cg.Init(output_ssa);
   if (p0)
-    cg.EnableDistributedP0(relaxed);
+    cg.EnableDistributedP0(relaxed, mesh_world);
   cg.SetEmitLineDirectives(tl::tl_config::EmitLineDirectivesEnabled());
 
   for (auto kv : mod->functions) {
@@ -141,6 +142,13 @@ TVM_FFI_STATIC_INIT_BLOCK() {
              ICHECK_EQ(mod->functions.size(), 1U)
                  << "Distributed P0 AOT exports exactly one device kernel";
              return ffi::String(AscendCodeGen(mod, true, relaxed));
+           })
+      .def("target.source.tilelang_ascend_distributed_mesh",
+           [](IRModule mod, int world) {
+             ICHECK(world >= 2 && world <= 16) << "Invalid distributed mesh world size";
+             ICHECK_EQ(mod->functions.size(), 1U)
+                 << "Distributed mesh AOT exports exactly one device kernel";
+             return ffi::String(AscendCodeGen(mod, true, false, world));
            })
       .def("target.build.ascend", BuildTileLangAscend)
       .def("target.build.tilelang_ascend", BuildTileLangAscend)

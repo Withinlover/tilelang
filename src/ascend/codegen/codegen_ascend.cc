@@ -759,9 +759,17 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
         << "Distributed P0 requires a vector kernel or one active AIV in an explicit mixed kernel";
     ICHECK_LE(f->params.size(), 16) << "Exceeded Distributed P0 launch table capacity";
     auto grid = f->GetAttr<ffi::Map<ffi::String, PrimExpr>>("thread_extent");
-    ICHECK(grid && grid.value().count("blockIdx.x") &&
-           is_const_int(grid.value()["blockIdx.x"], 1))
-        << "Distributed P0 requires exactly one block";
+    if (distributed_mesh_world_) {
+      ICHECK(grid && grid.value().count("blockIdx.x"))
+          << "Distributed mesh requires a static local block grid";
+      const auto *blocks = grid.value()["blockIdx.x"].as<IntImmNode>();
+      ICHECK(blocks && blocks->value >= 1 && blocks->value <= 32)
+          << "Distributed mesh supports 1 to 32 local blocks";
+    } else {
+      ICHECK(grid && grid.value().count("blockIdx.x") &&
+             is_const_int(grid.value()["blockIdx.x"], 1))
+          << "Distributed P0 requires exactly one block";
+    }
     name_supply_->ReserveName("tl_p0_launch");
     name_supply_->ReserveName("tl_p0_context");
     for (size_t i = 0; i < f->params.size(); ++i)
@@ -823,8 +831,12 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   }
   stream << ") {\n";
   this->PreFunctionBody(f);
-  if (has_distributed_p0_)
-    stream << "  tl::dist_p0::Context tl_p0_context(tl_p0_launch);\n";
+  if (has_distributed_p0_) {
+    stream << "  tl::dist_p0::Context tl_p0_context(tl_p0_launch";
+    if (distributed_mesh_world_)
+      stream << ", " << distributed_mesh_world_;
+    stream << ");\n";
+  }
   int func_scope = this->BeginScope();
   this->PrintStmt(f->body);
   if (has_distributed_p0_)
