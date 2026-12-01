@@ -121,7 +121,7 @@ def test_query_put_get_short_tail_and_empty_publication():
     kernel = _lower(rma)["rma_kernel"]
     calls = [c for c in _calls(kernel.body) if c.op.name.startswith(DIST)]
     names = {c.op.name.removeprefix(DIST) for c in calls}
-    assert names == ((set(TD.__all__) - {"Kernel", "wait_signal"}) | {"put_signal", "wait_until"}) | {"region"}
+    assert names == {"rank", "world_size", "remote", "put", "get", "wait", "signal", "put_signal", "wait_until", "region"}
     (put,) = [c for c in calls if c.op.name == DIST + "put"]
     _assert_descriptor(put.args[0], base="X", offset=8, count=7, mask=1)
     _assert_descriptor(put.args[1].args[0], base="Box", offset=1, count=7, mask=2)

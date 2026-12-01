@@ -48,7 +48,7 @@ public:
       Require(jetty.template Write<kTimeout, false>(
                   peer, Address(dst.region, true), Address(src, false),
                   src.count * src.width) == 0);
-      pending_ = true;
+      staged_ = true;
     }
     return work;
   }
@@ -63,7 +63,7 @@ public:
       // Write. The SDK's direct Jetty API currently exposes only writes.
       PostRead(jetty, peer, Address(src.region, true), Address(dst, false),
                static_cast<uint32_t>(dst.count * dst.width));
-      pending_ = true;
+      staged_ = true;
     }
     return work;
   }
@@ -75,16 +75,26 @@ public:
     auto jetty = Jetty();
     Require(jetty.template WriteValue<kTimeout, uint64_t, false>(
                 peer, Address(flag.region, true), generation) == 0);
-    pending_ = true;
+    staged_ = true;
     return work;
   }
 
   __aicore__ void Publish(Work work) {
-    Require(work.seq == issued_ && work.peer == 1 - Rank() &&
-            published_ + 1 == work.seq);
-    if (pending_)
+    PublishBatch(work);
+  }
+
+  template <typename... Requests>
+  __aicore__ void PublishBatch(Requests... requests) {
+    static_assert(sizeof...(Requests) > 0 && sizeof...(Requests) <= kMaxBatch);
+    uint32_t through = published_;
+    (CheckNext(requests, through), ...);
+    Require(through == issued_);
+    if (staged_) {
       Jetty().RingDoorbell();
-    published_ = work.seq;
+      pending_ = true;
+      staged_ = false;
+    }
+    published_ = through;
   }
 
   __aicore__ void WaitCompletion(Work &work) {
@@ -143,6 +153,7 @@ public:
 private:
   static constexpr int64_t kTimeout = 100000000;
   static constexpr uint64_t kDCacheLine = AscendC::CACHE_LINE_SIZE;
+  static constexpr uint32_t kMaxBatch = 8;
   static constexpr uint8_t kRead = 0, kWrite = 1, kSignal = 2;
 
   __aicore__ static void Require(bool ok) {
@@ -166,11 +177,19 @@ private:
   }
 
   __aicore__ Work Begin(int32_t peer, uint8_t kind, Region local) {
-    Require(peer == 1 - Rank() && published_ == issued_ && issued_ != UINT32_MAX);
-    // Bound the outstanding WQEs well below the standard channel capacity.
-    if (issued_ - completed_ >= 8)
+    Require(peer == 1 - Rank() && issued_ != UINT32_MAX);
+    // Drain only before opening a batch. Even a full batch plus prior
+    // outstanding writes occupies at most 15 entries in the >=16-entry SQ.
+    if (issued_ == published_ && issued_ - completed_ >= kMaxBatch)
       DrainThrough(issued_);
+    Require(issued_ - published_ < kMaxBatch && issued_ - completed_ < 2 * kMaxBatch - 1);
     return Work{++issued_, peer, kind, local, false};
+  }
+
+  __aicore__ void CheckNext(Work work, uint32_t &through) const {
+    Require(work.peer == 1 - Rank() && work.seq == through + 1 &&
+            work.seq <= issued_);
+    through = work.seq;
   }
 
   __aicore__ void CheckPublished(Work work) const {
@@ -184,6 +203,7 @@ private:
   }
 
   __aicore__ void DrainThrough(uint32_t seq) {
+    Require(issued_ == published_);
     if (seq <= completed_)
       return;
     Require(seq <= published_);
@@ -254,7 +274,7 @@ private:
   AscendC::TPipe pipe_;
   AscendC::TBuf<AscendC::TPosition::VECOUT> peer_buf_, jetty_buf_, sqe_buf_;
   uint32_t issued_{0}, published_{0}, completed_{0};
-  bool pending_{false};
+  bool staged_{false}, pending_{false};
 };
 
 } // namespace tl::dist_p0

@@ -23,6 +23,8 @@ _PLAN = {
     "wait": "plan_wait",
     "signal_epoch": "plan_publish",
     "wait_signal": "plan_receive",
+    "schedule_enqueue_write": "plan_enqueue_write",
+    "schedule_commit": "plan_commit_batch",
 }
 
 
@@ -42,12 +44,47 @@ def plan_distributed_jetty(func, _mod, _ctx):
         return _rewrite_call(node, _PLAN[op])
 
     body = tirx.stmt_functor.ir_transform(func.body, None, rewrite, ["tirx.Call"])
+    _verify_explicit_batches(body)
     return func.with_body(body)
+
+
+def _verify_explicit_batches(body):
+    """Each explicit batch is one straight-line, closed schedule."""
+    verified = set()
+
+    def visit(node):
+        if not isinstance(node, tirx.SeqStmt):
+            return
+        staged = []
+        for stmt in node.seq:
+            if isinstance(stmt, tirx.Bind) and _op_name(stmt.value) == _PREFIX + "plan_enqueue_write":
+                staged.append(stmt)
+            elif isinstance(stmt, tirx.Evaluate) and _op_name(stmt.value) == _PREFIX + "plan_commit_batch":
+                args = stmt.value.args
+                if not 1 <= len(args) <= 8 or len(args) != len(staged) or any(
+                    not var.same_as(bind.var) for var, bind in zip(args, staged)
+                ):
+                    raise ValueError("Jetty commit must cover every staged write once in enqueue order")
+                verified.update(x.value for x in staged)
+                verified.add(stmt.value)
+                staged.clear()
+            elif staged:
+                raise ValueError("Jetty staged writes require a contiguous enqueue/commit batch in one block")
+        if staged:
+            raise ValueError("Jetty staged writes require a matching commit in the same block")
+
+    tirx.stmt_functor.post_order_visit(body, visit)
+
+    def check(node):
+        if _op_name(node) in {_PREFIX + "plan_enqueue_write", _PREFIX + "plan_commit_batch"} and node not in verified:
+            raise ValueError("Jetty staged writes and commit must be statements in the same block")
+
+    tirx.stmt_functor.post_order_visit(body, check)
 
 
 @tirx.transform.prim_func_pass(opt_level=0, name="tl.LowerDistributedJetty")
 def lower_distributed_jetty(func, _mod, _ctx):
-    """P0: publish each enqueue immediately; CQ completion is distinct."""
+    """Publish ordinary requests immediately; preserve explicit batch boundaries."""
 
     def stmt(name, *args):
         return tirx.Evaluate(_call("jetty_" + name, "void", args))
@@ -59,6 +96,8 @@ def lower_distributed_jetty(func, _mod, _ctx):
             if name in {"plan_read", "plan_write"}:
                 op = "jetty_read" if name == "plan_read" else "jetty_write"
                 return tirx.SeqStmt([tirx.Bind(node.var, _rewrite_call(call, op)), stmt("commit", node.var)])
+            if name == "plan_enqueue_write":
+                return tirx.Bind(node.var, _rewrite_call(call, "jetty_write"))
             if name == "plan_publish":
                 slot, epoch, *deps = call.args
                 # Release is a distinct target command, not a generic CQ wait.
@@ -71,6 +110,8 @@ def lower_distributed_jetty(func, _mod, _ctx):
                 )
         if isinstance(node, tirx.Evaluate):
             name = _op_name(node.value).removeprefix(_PREFIX)
+            if name == "plan_commit_batch":
+                return tirx.Evaluate(_rewrite_call(node.value, "jetty_commit_batch"))
             if name == "plan_wait":
                 return tirx.Evaluate(_rewrite_call(node.value, "jetty_wait"))
             if name == "plan_receive":

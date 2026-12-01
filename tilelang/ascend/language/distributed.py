@@ -1,4 +1,4 @@
-"""Ascend P0 communication DSL (frontend only; not a runnable kernel backend).
+"""Ascend P0 communication DSL and experimental Jetty scheduling controls.
 
 All lengths and indices are in elements. HCCL handles, physical addresses,
 memory ordering implementation and request lowering do not belong in this IR.
@@ -19,7 +19,7 @@ from .kernel import Kernel as LocalKernel, MixedKernel
 
 from tilelang.utils.language import to_buffer_region, to_tile_region
 
-__all__ = ["Kernel", "rank", "world_size", "remote", "put", "get", "wait", "signal", "wait_signal"]
+__all__ = ["Kernel", "rank", "world_size", "remote", "put", "get", "wait", "signal", "wait_signal", "jetty"]
 
 _DATA_DTYPES = {"int32", "float32"}
 
@@ -171,12 +171,43 @@ def _submit(name, *args, peer=None):
     return _T.meta_var(_Work(_T.bind(_call(name, "handle", *args)), name, peer))
 
 
-def put(src, remote_dst):
-    """Submit a write; wait on the returned Work before reusing src."""
+def _write(name, src, remote_dst):
     src = _region(src, signal=False)
     ref = _remote(remote_dst, signal=False)
     _match(src, ref.region)
-    return _submit("put", to_tile_region(src, "r"), _operand(ref, "w"), peer=ref.peer)
+    return _submit(name, to_tile_region(src, "r"), _operand(ref, "w"), peer=ref.peer)
+
+
+def put(src, remote_dst):
+    """Submit a write; wait on the returned Work before reusing src."""
+    return _write("put", src, remote_dst)
+
+
+class _Jetty:
+    """Experimental Jetty schedule controls; uses the current rank's one SQ."""
+
+    @staticmethod
+    def enqueue_write(src, remote_dst):
+        """Stage a Write WQE without ringing the doorbell."""
+        return _write("schedule_enqueue_write", src, remote_dst)
+
+    @staticmethod
+    def commit(*works):
+        """Ring one doorbell for consecutive staged writes, in enqueue order."""
+        works = tuple(_unwrap(w) for w in works)
+        if not 1 <= len(works) <= 8:
+            raise ValueError("TD.jetty.commit expects 1 to 8 staged writes")
+        if any(not isinstance(w, _Work) or w.kind != "schedule_enqueue_write" for w in works):
+            raise TypeError("TD.jetty.commit expects TD.jetty.enqueue_write requests")
+        if len({w.token for w in works}) != len(works):
+            raise ValueError("Duplicate TD.jetty.commit request")
+        analyzer = arith.Analyzer()
+        if any(not analyzer.can_prove(w.peer == works[0].peer) for w in works[1:]):
+            raise ValueError("TD.jetty.commit requires writes to the same peer")
+        _T.evaluate(_call("schedule_commit", "void", *(w.token for w in works)))
+
+
+jetty = _Jetty()
 
 
 def get(remote_src, dst):
@@ -218,7 +249,8 @@ def _legacy_signal(remote_signal, *, value=1):
 def signal(remote_signal, epoch, *, after=()):
     """Publish a generation without moving payload.
 
-    ``after`` is a Put Work, or a static tuple of Put Work from the same peer.
+    ``after`` is one write Work or a static tuple of write Work to the same
+    peer. Explicit Jetty writes must have been committed first.
     All writes must be remotely ordered before this notification. Slot reuse
     requires a separate consumer acknowledgement and is not implied here.
     """
@@ -227,8 +259,8 @@ def signal(remote_signal, epoch, *, after=()):
     works = tuple(_unwrap(w) for w in after) if isinstance(after, tuple) else (_unwrap(after),)
     analyzer = arith.Analyzer()
     for work in works:
-        if not isinstance(work, _Work) or work.kind != "put":
-            raise TypeError("TD.signal(after=...) expects TD.put requests")
+        if not isinstance(work, _Work) or work.kind not in {"put", "schedule_enqueue_write"}:
+            raise TypeError("TD.signal(after=...) expects TD.put or TD.jetty.enqueue_write requests")
         if not analyzer.can_prove(work.peer == ref.peer):
             raise ValueError("TD.signal dependencies must target the same rank as the signal")
     if len({w.token for w in works}) != len(works):

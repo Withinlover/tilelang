@@ -73,6 +73,10 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
             name = node.op.name
             if name.startswith("tl.distributed.") and name.split(".")[-1] not in {"rank", "world_size", "region", "remote", "get", "wait"}:
                 unsupported.add(name)
+            if name in {"tl.distributed.schedule_enqueue_write", "tl.distributed.schedule_commit"}:
+                if not jetty:
+                    raise ValueError("Explicit Jetty schedules require backend='jetty'")
+                jetty_requires_validation = True
             if name in {"tl.distributed.get", "tl.distributed.wait_signal", "tl.distributed.signal_epoch"}:
                 jetty_requires_validation |= name == "tl.distributed.get" or len(node.args) > 2
             if (mesh or jetty) and name == "tl.distributed.remote":
@@ -136,7 +140,7 @@ def compile_device(artifact: P0Source, *, path_target=None, jetty_include=None, 
             raise RuntimeError("AIV UB_MEM P0 requires the CANN 9.1.0 SDK")
     elif artifact.backend == "jetty":
         if artifact.jetty_requires_validation and not experimental_jetty:
-            raise RuntimeError("Jetty Get, ordered release and payload acquire are hardware-validation only")
+            raise RuntimeError("Jetty Get, ordered release, payload acquire and explicit schedules are hardware-validation only")
         jetty_include = Path(jetty_include) if jetty_include is not None else ain
         if not (jetty_include / "jetty" / "hcomm_jetty.h").is_file():
             raise RuntimeError("Jetty requires matching asc-comm Jetty device headers; none in this SDK")

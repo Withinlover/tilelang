@@ -50,7 +50,7 @@ def test_all_nine_ops_and_work_order():
 
     ops = calls(transfer)
     names = [op.op.name.removeprefix("tl.distributed.") for op in ops]
-    assert set(names) == (set(TD.__all__) - {"Kernel", "wait_signal"}) | {"put_signal", "wait_until"}
+    assert set(names) == {"rank", "world_size", "remote", "put", "get", "wait", "signal", "put_signal", "wait_until"}
     assert [name for name in names if name not in {"rank", "world_size", "remote"}] == [
         "wait_until",
         "put",

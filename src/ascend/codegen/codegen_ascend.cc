@@ -1981,6 +1981,7 @@ bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
   const char *method = name == "jetty_read"     ? "EnqueueRead"
                        : name == "jetty_write"  ? "EnqueueWrite"
                        : name == "jetty_commit" ? "Publish"
+                       : name == "jetty_commit_batch" ? "PublishBatch"
                        : name == "jetty_wait"   ? "WaitCompletion"
                        : name == "jetty_signal" ? "EnqueueSignal"
                        : name == "jetty_poll"   ? "PollGeneration"

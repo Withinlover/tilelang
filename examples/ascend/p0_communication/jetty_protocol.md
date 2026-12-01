@@ -76,3 +76,39 @@ There were intermittent environment failures before kernel launch
 (`TsdOpenNetService` / HCCL root info) on a separate run. The successful
 data-path run still logged `ubCqDestroy failed` on communicator teardown;
 it does not establish a clean production resource lifecycle.
+
+## Explicit Jetty schedule
+
+The same kernel can opt into batching just its two payload writes:
+
+```python
+a = TD.jetty.enqueue_write(Src[r, 0:128], TD.remote(Inbox[0:128], peer=peer))
+b = TD.jetty.enqueue_write(Src[r, 128:256], TD.remote(Inbox[128:256], peer=peer))
+TD.jetty.commit(a, b)
+ready = TD.signal(TD.remote(Flag[64], peer=peer), epoch, after=(a, b))
+TD.wait(ready)
+TD.wait_signal(Flag[64], epoch, acquire=(Inbox[0:128], Inbox[128:256]))
+```
+
+Run the same fixture with `--batch-writes` to select this schedule. The
+explicit requests retain their region effects through the normal Ascend
+passes. The late planner validates a closed straight-line batch of 1–8
+consecutive writes to the same peer. The lowering uses the same
+`jetty_write` target command as ordinary Put, but emits one
+`jetty_commit_batch` (one doorbell for nonempty payload), rather than a
+`jetty_commit` per write. CQ completion, release and acquire still use
+the common target commands. A commit is not a wait, release or acquire.
+Both schedules share the same AOT launch record and runner. The batch
+entry point requires the Jetty backend and the experimental compile flag.
+
+This intentionally does not expose arbitrary WQE fields, raw addresses,
+cross-block scheduling or shared/multiple queues. The same extension
+pattern could accept a separate Hcomm-level schedule into the planner, but
+Hcomm channel/batch handles and queue ownership would require their own
+legality checks and have not been implemented or hardware-tested here.
+
+On 950PR cards 5 and 7 under CANN 9.3.0, both the ordinary Put path and
+the explicit batch path compiled to device AIBIN and passed every
+two-generation and Get check on both ranks using the same runner. This
+confirms schedule control and equivalent protocol behavior for this
+fixture; it is not a throughput measurement.

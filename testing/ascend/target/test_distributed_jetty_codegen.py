@@ -140,3 +140,98 @@ def test_duplicate_dependency_is_rejected():
             with T.Kernel(1):
                 p = TD.put(X, TD.remote(X, peer=1))
                 TD.signal(TD.remote(F[0], peer=1), 1, after=(p, p))
+
+
+def test_explicit_jetty_batch_shares_protocol_and_codegen():
+    # Run the exact same payload/ready/ACK/Get protocol with two schedules.
+    from examples.ascend.p0_communication.jetty_protocol import make_jetty_protocol
+
+    func = make_jetty_protocol(batch_writes=True)
+    ctx = create_backend_context("ascend", None, "auto")
+    with ctx.target:
+        _, device, _, _, _ = lower_to_host_device_ir(func, ctx)
+        semantic = _prepare_device_codegen_mod(device)
+        plan = plan_distributed_jetty(semantic)
+        lowered = lower_distributed_jetty(plan)
+
+    def effects(mod, prefix):
+        return [name for name, _ in _calls(mod) if name.startswith(prefix)]
+
+    assert effects(semantic, "schedule_") == [
+        "schedule_enqueue_write",
+        "schedule_enqueue_write",
+        "schedule_commit",
+    ]
+    assert [op for op in effects(plan, "plan_") if op in ("plan_enqueue_write", "plan_commit_batch")] == [
+        "plan_enqueue_write",
+        "plan_enqueue_write",
+        "plan_commit_batch",
+    ]
+    ops = effects(lowered, "jetty_")
+    at = ops.index("jetty_write")
+    assert ops[at : at + 5] == [
+        "jetty_write",
+        "jetty_write",
+        "jetty_commit_batch",
+        "jetty_release",
+        "jetty_signal",
+    ]
+    explicit = export_source(func, backend="jetty")
+    automatic = export_source(make_jetty_protocol(), backend="jetty")
+    assert explicit.symbol == automatic.symbol
+    assert explicit.device_params == automatic.device_params
+    assert explicit.remote_params == automatic.remote_params
+    assert explicit.source.count(".PublishBatch(") == 1
+    assert explicit.source.count(".Publish(") == automatic.source.count(".Publish(") - 2
+    for op in ("EnqueueWrite", "Release", "EnqueueSignal", "PollGeneration", "Acquire", "EnqueueRead"):
+        assert explicit.source.count(f".{op}(") == automatic.source.count(f".{op}(")
+    with pytest.raises(RuntimeError, match="hardware-validation only"):
+        compile_device(explicit)
+    for backend in ("ain", "aiv_ub_mem"):
+        with pytest.raises(ValueError, match="require backend='jetty'"):
+            export_source(func, backend=backend)
+
+
+@pytest.mark.parametrize("case", ["missing", "reversed", "partial", "wait_before_commit", "branch"])
+def test_rejects_unclosed_or_reordered_explicit_jetty_batch(case):
+    # The five invalid shapes use the same writes and differ only in how
+    # the schedule is assembled. The macros inline into the lexical block.
+    @T.macro
+    def missing(a, b):
+        T.evaluate(0)
+
+    @T.macro
+    def reversed_order(a, b):
+        TD.jetty.commit(b, a)
+
+    @T.macro
+    def partial(a, b):
+        TD.jetty.commit(a)
+
+    @T.macro
+    def premature_wait(a, b):
+        TD.wait(a)
+        TD.jetty.commit(a, b)
+
+    @T.macro
+    def branch(a, b):
+        if TD.rank() == 0:
+            TD.jetty.commit(a, b)
+
+    schedule = {
+        "missing": missing,
+        "reversed": reversed_order,
+        "partial": partial,
+        "wait_before_commit": premature_wait,
+        "branch": branch,
+    }[case]
+
+    @T.prim_func
+    def invalid(X: T.Tensor((128,), "int32"), Y: T.Tensor((128,), "int32")):
+        with T.Kernel(1):
+            a = TD.jetty.enqueue_write(X[0:64], TD.remote(Y[0:64], peer=1))
+            b = TD.jetty.enqueue_write(X[64:128], TD.remote(Y[64:128], peer=1))
+            schedule(a, b)
+
+    with pytest.raises(ValueError, match="Jetty (commit|staged)"):
+        export_source(invalid, backend="jetty")
