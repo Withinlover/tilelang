@@ -20,7 +20,7 @@ def _assert_compiles(source, arch="dav-3510", extra_options=()):
         pytest.skip(str(exc))
 
     options = ["-I" + TILELANG_TEMPLATE_PATH, *extra_options]
-    binary = bisheng.compile_ascend(source, target_format="aibin", npu_arch=arch, options=options)
+    binary = bisheng.compile_ascend(source, npu_arch=arch, options=options)
     assert binary.startswith(b"\x7fELF")
 
 

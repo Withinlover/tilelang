@@ -99,9 +99,6 @@ def compile_device(artifact: P0Source, *, path_target=None) -> bytearray:
     compiler = Path(bisheng.find_bisheng_path()).resolve()
     if not compiler.is_relative_to(sdk.resolve()):
         raise RuntimeError(f"Bisheng {compiler} does not belong to the selected CANN SDK {sdk}")
-    linker = Path(bisheng.find_ld_lld_path()).resolve()
-    if not linker.is_relative_to(sdk.resolve()):
-        raise RuntimeError(f"ld.lld {linker} does not belong to the selected CANN SDK {sdk}")
     includes = [
         TILELANG_TEMPLATE_PATH,
         headers,
@@ -119,7 +116,6 @@ def compile_device(artifact: P0Source, *, path_target=None) -> bytearray:
     return bisheng.compile_ascend(
         artifact.source,
         npu_arch="dav-3510",
-        target_format="aibin",
         options=[f"-I{path}" for path in includes],
         path_target=path_target,
     )
