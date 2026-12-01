@@ -39,18 +39,18 @@ def test_all_nine_ops_and_work_order():
                 dst = TD.remote(Inbox[s, :], peer=p)
                 ready = TD.remote(Ready[s], peer=p)
                 if k >= 2:
-                    TD.wait_until(Ack[s], value=g - 1)
+                    TD._legacy_wait_until(Ack[s], value=g - 1)
                 put = TD.put(X[k, :], dst)
                 TD.wait(put)
-                pub = TD.put_signal(X[k, :], dst, signal=ready)
+                pub = TD._legacy_put_signal(X[k, :], dst, signal=ready)
                 TD.wait(pub)
-                TD.wait_until(Ready[s], value=g)
+                TD._legacy_wait_until(Ready[s], value=g)
                 TD.wait(TD.get(dst, Out[k, :]))
-                TD.wait(TD.signal(TD.remote(Ack[s], peer=p)))
+                TD.wait(TD._legacy_signal(TD.remote(Ack[s], peer=p)))
 
     ops = calls(transfer)
     names = [op.op.name.removeprefix("tl.distributed.") for op in ops]
-    assert set(names) == set(TD.__all__) - {"Kernel"}
+    assert set(names) == (set(TD.__all__) - {"Kernel", "wait_signal"}) | {"put_signal", "wait_until"}
     assert [name for name in names if name not in {"rank", "world_size", "remote"}] == [
         "wait_until",
         "put",
@@ -86,7 +86,7 @@ def test_offsets_short_tail_and_empty_publish():
             work = TD.put(X[8:15], TD.remote(Box[1:8], peer=1))
             TD.wait(work)
             TD.wait(work)
-            TD.wait(TD.put_signal(X[0:0], TD.remote(Box[16:16], peer=1), signal=TD.remote(Ready[1], peer=1)))
+            TD.wait(TD._legacy_put_signal(X[0:0], TD.remote(Box[16:16], peer=1), signal=TD.remote(Ready[1], peer=1)))
 
     ops = calls(transfer)
     (put,) = [op for op in ops if op.op.name == "tl.distributed.put"]
@@ -110,7 +110,7 @@ def test_reject_mismatched_peers():
         @T.prim_func
         def invalid(X: T.Tensor((8,), "int32"), S: T.Tensor((1,), "uint64")):
             with T.Kernel(1):
-                TD.wait(TD.put_signal(X, TD.remote(X, peer=1), signal=TD.remote(S[0], peer=0)))
+                TD.wait(TD._legacy_put_signal(X, TD.remote(X, peer=1), signal=TD.remote(S[0], peer=0)))
 
 
 def test_reject_invalid_regions():
@@ -136,9 +136,9 @@ def test_reject_invalid_use():
     with pytest.raises(TypeError, match="data region"):
         TD.put(a, TD.remote(s[0], peer=0))
     with pytest.raises(TypeError, match="uint64"):
-        TD.wait_until(a[0], value=1)
+        TD._legacy_wait_until(a[0], value=1)
     with pytest.raises(ValueError, match="signal increment"):
-        TD.signal(TD.remote(s[0], peer=0), value=0)
+        TD._legacy_signal(TD.remote(s[0], peer=0), value=0)
     with pytest.raises(TypeError, match="Work"):
         TD.wait(TD.remote(a, peer=0))
 

@@ -108,7 +108,7 @@ def test_rejects_aic_only_and_multi_block():
     @T.prim_func
     def several(S: T.Tensor((1,), "uint64")):
         with T.Kernel(2):
-            TD.wait(TD.signal(TD.remote(S[0], peer=1)))
+            TD.wait(TD._legacy_signal(TD.remote(S[0], peer=1)))
 
     with pytest.raises(tilelang.tvm.error.InternalError, match="requires exactly one block"):
         export_source(several)
@@ -121,7 +121,7 @@ def test_rejects_conflicting_ub():
             ub = T.alloc_shared((64,), "float32")
             T.copy(X, ub)
             T.copy(ub, Y)
-            TD.wait(TD.signal(TD.remote(S[0], peer=1)))
+            TD.wait(TD._legacy_signal(TD.remote(S[0], peer=1)))
 
     with pytest.raises(tilelang.tvm.error.InternalError, match="reserves UB for AIN"):
         export_source(both)
@@ -130,7 +130,7 @@ def test_rejects_conflicting_ub():
 @T.prim_func
 def _large_transfers(X: T.Tensor((67108866,), "int32"), Y: T.Tensor((67108866,), "int32"), S: T.Tensor((1,), "uint64")):
     with T.Kernel(1):
-        first = TD.put_signal(X[0:67108865], TD.remote(Y[1:67108866], peer=1), signal=TD.remote(S[0], peer=1))
+        first = TD._legacy_put_signal(X[0:67108865], TD.remote(Y[1:67108866], peer=1), signal=TD.remote(S[0], peer=1))
         TD.wait(first)
         second = TD.get(TD.remote(Y[1:67108866], peer=1), X[0:67108865])
         # A repeated wait on completed first must not drain the newer second.

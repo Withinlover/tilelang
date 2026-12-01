@@ -19,7 +19,7 @@ from .kernel import Kernel as LocalKernel, MixedKernel
 
 from tilelang.utils.language import to_buffer_region, to_tile_region
 
-__all__ = ["Kernel", "rank", "world_size", "remote", "put", "get", "wait", "put_signal", "signal", "wait_until"]
+__all__ = ["Kernel", "rank", "world_size", "remote", "put", "get", "wait", "signal", "wait_signal"]
 
 _DATA_DTYPES = {"int32", "float32"}
 
@@ -34,6 +34,8 @@ class _Remote:
 @dataclass(frozen=True)
 class _Work:
     token: tirx.Var
+    kind: str
+    peer: tirx.PrimExpr | None
 
 
 def _unwrap(value):
@@ -164,9 +166,9 @@ def _match(a, b):
         raise ValueError("Transfer source and destination must have matching tile shapes")
 
 
-def _submit(name, *args):
+def _submit(name, *args, peer=None):
     # Emit once at submission, not on TD.wait or each reuse of a Work.
-    return _T.meta_var(_Work(_T.bind(_call(name, "handle", *args))))
+    return _T.meta_var(_Work(_T.bind(_call(name, "handle", *args)), name, peer))
 
 
 def put(src, remote_dst):
@@ -174,7 +176,7 @@ def put(src, remote_dst):
     src = _region(src, signal=False)
     ref = _remote(remote_dst, signal=False)
     _match(src, ref.region)
-    return _submit("put", to_tile_region(src, "r"), _operand(ref, "w"))
+    return _submit("put", to_tile_region(src, "r"), _operand(ref, "w"), peer=ref.peer)
 
 
 def get(remote_src, dst):
@@ -197,7 +199,7 @@ def _counter(value, *, increment):
     return _integer(value, "uint64", "signal increment" if increment else "signal threshold", int(increment), 2**64 - 1)
 
 
-def put_signal(src, remote_dst, *, signal, value=1):
+def _legacy_put_signal(src, remote_dst, *, signal, value=1):
     """Submit a write followed by a single release publication, even if empty."""
     src = _region(src, signal=False)
     ref, flag = _remote(remote_dst, signal=False), _remote(signal, signal=True)
@@ -207,13 +209,49 @@ def put_signal(src, remote_dst, *, signal, value=1):
     return _submit("put_signal", to_tile_region(src, "r"), _operand(ref, "w"), _operand(flag, "rw"), _counter(value, increment=True))
 
 
-def signal(remote_signal, *, value=1):
-    """Submit an ordered increment to a remote uint64 slot."""
+def _legacy_signal(remote_signal, *, value=1):
+    """Legacy AIN counter increment, for the old diagnostic fixtures."""
     ref = _remote(remote_signal, signal=True)
     return _submit("signal", _operand(ref, "rw"), _counter(value, increment=True))
 
 
-def wait_until(signal, *, value):
+def signal(remote_signal, epoch, *, after=()):
+    """Publish a generation without moving payload.
+
+    ``after`` is a Put Work, or a static tuple of Put Work from the same peer.
+    All writes must be remotely ordered before this notification. Slot reuse
+    requires a separate consumer acknowledgement and is not implied here.
+    """
+    ref = _remote(remote_signal, signal=True)
+    after = _unwrap(after)
+    works = tuple(_unwrap(w) for w in after) if isinstance(after, tuple) else (_unwrap(after),)
+    analyzer = arith.Analyzer()
+    for work in works:
+        if not isinstance(work, _Work) or work.kind != "put":
+            raise TypeError("TD.signal(after=...) expects TD.put requests")
+        if not analyzer.can_prove(work.peer == ref.peer):
+            raise ValueError("TD.signal dependencies must target the same rank as the signal")
+    if len({w.token for w in works}) != len(works):
+        raise ValueError("Duplicate TD.signal dependency")
+    epoch = _integer(epoch, "uint64", "signal epoch", 1, 2**64 - 1)
+    return _submit("signal_epoch", _operand(ref, "w"), epoch, *(w.token for w in works), peer=ref.peer)
+
+
+def wait_signal(local_signal, epoch, *, acquire=()):
+    """Wait for an exact generation, then acquire the listed local GM regions.
+
+    An empty tuple waits for the control signal only. The caller must not let
+    the producer skip this generation or overwrite data before consumption.
+    """
+    slot = _region(local_signal, signal=True)
+    acquire = _unwrap(acquire)
+    payloads = acquire if isinstance(acquire, tuple) else (acquire,)
+    regions = [to_tile_region(_region(_unwrap(value), signal=False), "r") for value in payloads]
+    epoch = _integer(epoch, "uint64", "signal epoch", 1, 2**64 - 1)
+    _T.evaluate(_call("wait_signal", "void", to_tile_region(slot, "r"), epoch, *regions))
+
+
+def _legacy_wait_until(signal, *, value):
     """Wait for a local uint64 counter >= value with logical acquire semantics."""
     slot = _region(signal, signal=True)
     _T.evaluate(_call("wait_until", "void", to_tile_region(slot, "r"), _counter(value, increment=False)))

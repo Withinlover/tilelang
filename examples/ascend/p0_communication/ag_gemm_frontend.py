@@ -28,8 +28,8 @@ def ag_gemm_two_rank(
             tile_row = k * 256
             slot_row = slot * 256
             if k >= 2:
-                TD.wait_until(Ack[slot], value=generation - 1)
-            req = TD.put_signal(
+                TD._legacy_wait_until(Ack[slot], value=generation - 1)
+            req = TD._legacy_put_signal(
                 A[tile_row : tile_row + 256, :],
                 TD.remote(Inbox[slot_row : slot_row + 256, :], peer=peer),
                 signal=TD.remote(Ready[slot], peer=peer),
@@ -41,11 +41,11 @@ def ag_gemm_two_rank(
             T.copy(acc, Out[rank * 2048 + tile_row, 0])
             TD.wait(req)
 
-            TD.wait_until(Ready[slot], value=generation)
+            TD._legacy_wait_until(Ready[slot], value=generation)
             T.copy(Inbox[slot_row : slot_row + 256, :], a_l1)
             T.gemm(a_l1, w_l1, acc, transpose_B=True, clear_accum=True)
             T.copy(acc, Out[peer * 2048 + tile_row, 0])
-            TD.wait(TD.signal(TD.remote(Ack[slot], peer=peer)))
+            TD.wait(TD._legacy_signal(TD.remote(Ack[slot], peer=peer)))
 
 
 if __name__ == "__main__":

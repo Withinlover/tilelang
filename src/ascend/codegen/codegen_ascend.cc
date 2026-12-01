@@ -350,7 +350,8 @@ std::string_view DistributedP0Op(const CallNode *call) {
 }
 
 bool IsDistributedP0Submit(std::string_view op) {
-  return op == "put" || op == "get" || op == "put_signal" || op == "signal";
+  return op == "put" || op == "get" || op == "put_signal" || op == "signal" ||
+         op == "jetty_read" || op == "jetty_write" || op == "jetty_signal";
 }
 
 } // namespace
@@ -746,6 +747,9 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   }
 
   if (has_distributed_p0_) {
+    const bool jetty = f->HasNonzeroAttr("tl.distributed.jetty");
+    ICHECK(!jetty || kernel_mode_ == AscendKernelMode::kVector)
+        << "Jetty P0 currently supports a single AIV, not mixed kernels";
     ICHECK(enable_distributed_p0_)
         << "Distributed P0 requires the explicit AscendC AOT source exporter; "
            "the standard JIT launcher does not bind its HCCL windows.";
@@ -774,7 +778,11 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     name_supply_->ReserveName("tl_p0_context");
     for (size_t i = 0; i < f->params.size(); ++i)
       p0_param_index_[f->params[i].get()] = i;
-    preamble_stream_ << "#include <tl_templates/ascend/distributed_p0.h>\n";
+    if (jetty) {
+      preamble_stream_ << "#include <tl_templates/ascend/distributed_jetty.h>\n";
+    } else {
+      preamble_stream_ << "#include <tl_templates/ascend/distributed_p0.h>\n";
+    }
   }
 
   auto global_symbol = f->GetAttr<ffi::String>(tvm::attr::kGlobalSymbol);
@@ -1961,7 +1969,23 @@ bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
        << PrintExpr(op->args[1]) << "}";
     return true;
   }
-  const char *method = name == "put"          ? "Put"
+  if (name == "jetty_release") {
+    ICHECK_GT(op->args.size(), 1U);
+    // Every request remains an explicit use in the target TIR.
+    os << "tl_p0_context.Release(" << PrintExpr(op->args[0]);
+    for (size_t i = 1; i < op->args.size(); ++i)
+      os << ", " << PrintExpr(op->args[i]);
+    os << ")";
+    return true;
+  }
+  const char *method = name == "jetty_read"     ? "EnqueueRead"
+                       : name == "jetty_write"  ? "EnqueueWrite"
+                       : name == "jetty_commit" ? "Publish"
+                       : name == "jetty_wait"   ? "WaitCompletion"
+                       : name == "jetty_signal" ? "EnqueueSignal"
+                       : name == "jetty_poll"   ? "PollGeneration"
+                       : name == "jetty_acquire" ? "Acquire"
+                       : name == "put"          ? "Put"
                        : name == "get"        ? "Get"
                        : name == "put_signal" ? "PutSignal"
                        : name == "signal"     ? "Signal"

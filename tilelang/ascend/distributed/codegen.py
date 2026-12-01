@@ -8,6 +8,7 @@ import tvm
 from tvm import tirx
 
 from tilelang.ascend.transform.distributed_p0 import has_distributed_calls
+from tilelang.ascend.transform.distributed_jetty import lower_distributed_jetty, plan_distributed_jetty
 from tilelang.backend.module import create_backend_context
 from tilelang.contrib import bisheng
 from tilelang.engine.lower import _prepare_device_codegen_mod, lower_to_host_device_ir
@@ -27,6 +28,7 @@ class P0Source:
     mesh_shape: tuple[int, ...] = ()
     remote_params: tuple[int, ...] = ()
     mixed: bool = False
+    jetty_requires_validation: bool = False
 
 
 def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, backend: str = "ain") -> P0Source:
@@ -39,8 +41,11 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
         raise ValueError("Expected one distributed P0 PrimFunc")
     ub_mem = backend in {"aiv_ub_mem", "aiv_ub_mem_mesh"}
     mesh = backend == "aiv_ub_mem_mesh"
-    if not ub_mem and backend != "ain":
+    jetty = backend == "jetty"
+    if not ub_mem and not jetty and backend != "ain":
         raise ValueError(f"Unknown P0 backend: {backend}")
+    if jetty and allow_relaxed_polling:
+        raise ValueError("Jetty cannot silently fall back to RELAX polling")
     if ub_mem and allow_relaxed_polling:
         raise ValueError("CANN 9.1 AIV UB_MEM P0 is Pull-only")
     shape = tuple(int(v) for v in (func.attrs.get("tl.distributed.mesh_shape", ()) if func.attrs else ()))
@@ -59,14 +64,18 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
         window_params = set()
         remote_params = set()
         unsupported = set()
+        jetty_requires_validation = False
 
         def visit(node):
+            nonlocal jetty_requires_validation
             if not isinstance(node, tirx.Call) or not isinstance(node.op, tvm.ir.Op):
                 return
             name = node.op.name
             if name.startswith("tl.distributed.") and name.split(".")[-1] not in {"rank", "world_size", "region", "remote", "get", "wait"}:
                 unsupported.add(name)
-            if mesh and name == "tl.distributed.remote":
+            if name in {"tl.distributed.get", "tl.distributed.wait_signal", "tl.distributed.signal_epoch"}:
+                jetty_requires_validation |= name == "tl.distributed.get" or len(node.args) > 2
+            if (mesh or jetty) and name == "tl.distributed.remote":
                 region = node.args[0]
                 for i, param in enumerate(kernel.params):
                     if region.args[0].same_as(param):
@@ -90,6 +99,8 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
             blocks = int(kernel.attrs["thread_extent"]["blockIdx.x"])
         else:
             build = tvm.get_global_func("target.source.tilelang_ascend_distributed_p0")
+            if jetty:
+                device = lower_distributed_jetty(plan_distributed_jetty(device))
             source = str(build(device, allow_relaxed_polling))
         if ub_mem:
             include = "<tl_templates/ascend/distributed_p0.h>"
@@ -109,10 +120,11 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
         shape,
         tuple(sorted(remote_params)),
         mesh and "__mix__(1, 2)" in source,
+        jetty and jetty_requires_validation,
     )
 
 
-def compile_device(artifact: P0Source, *, path_target=None) -> bytearray:
+def compile_device(artifact: P0Source, *, path_target=None, jetty_include=None, experimental_jetty: bool = False) -> bytearray:
     """Build an actual dav-3510 AIBIN ELF against the selected backend SDK."""
     home = bisheng.get_cann_home()
     sdk = Path(home)
@@ -122,13 +134,24 @@ def compile_device(artifact: P0Source, *, path_target=None) -> bytearray:
     if artifact.backend in {"aiv_ub_mem", "aiv_ub_mem_mesh"}:
         if not home or not (version == "9.1.0" or version.startswith("9.1.0.")):
             raise RuntimeError("AIV UB_MEM P0 requires the CANN 9.1.0 SDK")
+    elif artifact.backend == "jetty":
+        if artifact.jetty_requires_validation and not experimental_jetty:
+            raise RuntimeError("Jetty Get, ordered release and payload acquire are hardware-validation only")
+        jetty_include = Path(jetty_include) if jetty_include is not None else ain
+        if not (jetty_include / "jetty" / "hcomm_jetty.h").is_file():
+            raise RuntimeError("Jetty requires matching asc-comm Jetty device headers; none in this SDK")
     elif artifact.backend == "ain":
         if not home or not (version == "9.2.0" or version.startswith("9.2.0.")) or not (ain / "ain" / "ain.h").is_file():
             raise RuntimeError("Distributed P0 requires installed CANN 9.2.0 and its matching AIN device headers")
     else:
         raise ValueError(f"Unknown P0 backend: {artifact.backend}")
     compiler = Path(bisheng.find_bisheng_path()).resolve()
-    if not compiler.is_relative_to(sdk.resolve()):
+    # Relocatable shared CANN installations may symlink bin/bisheng to
+    # a sibling tool directory. Match their explicit SDK entry point.
+    sdk_compiler = sdk / "bin" / "bisheng"
+    if not compiler.is_relative_to(sdk.resolve()) and not (
+        artifact.backend == "jetty" and sdk_compiler.is_file() and compiler == sdk_compiler.resolve()
+    ):
         raise RuntimeError(f"Bisheng {compiler} does not belong to the selected CANN SDK {sdk}")
     includes = [
         TILELANG_TEMPLATE_PATH,
@@ -144,9 +167,17 @@ def compile_device(artifact: P0Source, *, path_target=None) -> bytearray:
     ]
     if artifact.backend == "ain":
         includes.insert(includes.index(sdk / "include"), ain)
+    options = [f"-I{path}" for path in includes]
+    if artifact.backend == "jetty":
+        options.insert(0, f"-I{jetty_include}")
+        if version.startswith("9.3."):
+            # Bisheng 15 advertises concepts but rejects libstdc++ 13's
+            # constrained std::pair assignment in CCE device compilation.
+            # Disable the library feature test, not C++20 syntax.
+            options.append("-U__cpp_concepts")
     return bisheng.compile_ascend(
         artifact.source,
         npu_arch="dav-3510",
-        options=[f"-I{path}" for path in includes],
+        options=options,
         path_target=path_target,
     )

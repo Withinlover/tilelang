@@ -113,15 +113,15 @@ def test_query_put_get_short_tail_and_empty_publication():
             peer = (TD.rank() + 1) % TD.world_size()
             w = TD.put(X[8:15], TD.remote(Box[1:8], peer=peer))
             TD.wait(w)
-            TD.wait_until(Ready[1], value=2**32 + 7)
+            TD._legacy_wait_until(Ready[1], value=2**32 + 7)
             TD.wait(TD.get(TD.remote(Box[1:8], peer=peer), Local[2:9]))
-            TD.wait(TD.put_signal(X[16:16], TD.remote(Box[16:16], peer=peer), signal=TD.remote(Ready[1], peer=peer)))
-            TD.wait(TD.signal(TD.remote(Ack[1], peer=peer)))
+            TD.wait(TD._legacy_put_signal(X[16:16], TD.remote(Box[16:16], peer=peer), signal=TD.remote(Ready[1], peer=peer)))
+            TD.wait(TD._legacy_signal(TD.remote(Ack[1], peer=peer)))
 
     kernel = _lower(rma)["rma_kernel"]
     calls = [c for c in _calls(kernel.body) if c.op.name.startswith(DIST)]
     names = {c.op.name.removeprefix(DIST) for c in calls}
-    assert names == (set(TD.__all__) - {"Kernel"}) | {"region"}
+    assert names == ((set(TD.__all__) - {"Kernel", "wait_signal"}) | {"put_signal", "wait_until"}) | {"region"}
     (put,) = [c for c in calls if c.op.name == DIST + "put"]
     _assert_descriptor(put.args[0], base="X", offset=8, count=7, mask=1)
     _assert_descriptor(put.args[1].args[0], base="Box", offset=1, count=7, mask=2)
@@ -150,7 +150,7 @@ def test_plain_sibling_still_uses_same_automatic_pipeline():
     @T.prim_func
     def publish(S: T.Tensor((1,), "uint64")):
         with T.Kernel(1):
-            TD.wait(TD.signal(TD.remote(S[0], peer=1)))
+            TD.wait(TD._legacy_signal(TD.remote(S[0], peer=1)))
 
     alone = _lower(local_copy)["local_copy_kernel"]
     pair = _lower(tvm.IRModule({"local_copy": local_copy, "publish": publish}))

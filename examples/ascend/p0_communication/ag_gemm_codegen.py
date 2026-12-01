@@ -139,21 +139,21 @@ def make_ag_gemm(
                                     T.ascend_cross_core_wait_flag(pull_sync, "PIPE_S", 4)
                         else:
                             if k >= 2:
-                                TD.wait_until(Ack[slot], value=generation - 1)
-                            req = TD.put_signal(
+                                TD._legacy_wait_until(Ack[slot], value=generation - 1)
+                            req = TD._legacy_put_signal(
                                 A[tile_row : tile_row + rows, :],
                                 TD.remote(Inbox[slot_row : slot_row + rows, :], peer=peer),
                                 signal=TD.remote(Ready[slot], peer=peer),
                             )
                             T.ascend_cross_core_set_flag(2, "PIPE_S", 2)
                             TD.wait(req)
-                            TD.wait_until(Ready[slot], value=generation)
+                            TD._legacy_wait_until(Ready[slot], value=generation)
                             # Diagnostic RELAX observation -> local AIC handoff.
                             # A future documented acquire belongs before this handoff
                             # or in the consumer load path, with the required scope.
                             T.ascend_cross_core_set_flag(2, "PIPE_S", 3)
                             T.ascend_cross_core_wait_flag(2, "PIPE_S", 4)
-                            TD.wait(TD.signal(TD.remote(Ack[slot], peer=peer)))
+                            TD.wait(TD._legacy_signal(TD.remote(Ack[slot], peer=peer)))
             else:
                 with T.Vector(1):
                     T.ascend_pipe_barrier("PIPE_ALL")
@@ -178,8 +178,8 @@ def region_p0(
         TD.wait(TD.get(TD.remote(Y[16:23], peer=peer), X[32:39]))
         TD.wait(TD.put(X[0:0], TD.remote(Y[0:0], peer=peer)))
         TD.wait(TD.get(TD.remote(Y[0:0], peer=peer), X[0:0]))
-        TD.wait(TD.put_signal(X[0:0], TD.remote(Y[0:0], peer=peer), signal=TD.remote(Flag[1], peer=peer)))
-        TD.wait_until(Flag[1], value=4294967296)
+        TD.wait(TD._legacy_put_signal(X[0:0], TD.remote(Y[0:0], peer=peer), signal=TD.remote(Flag[1], peer=peer)))
+        TD._legacy_wait_until(Flag[1], value=4294967296)
 
 
 @T.prim_func
