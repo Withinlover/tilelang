@@ -262,9 +262,10 @@ int main(int argc, char **argv) {
       local_probe(argv[1], std::stoi(argv[2]));
       return 0;
     }
-    require(argc == 7, "usage: ag_gemm_mesh_runner <artifact-dir> <dev0> <dev1> <dev2> <dev3> <collective|copy|gemm>");
+    require(argc == 7, "usage: ag_gemm_mesh_runner <artifact-dir> <dev0> <dev1> <dev2> <dev3> <collective|copy|gemm|gemm28>");
     const std::string dir = argv[1], mode = argv[6];
-    require(mode == "collective" || mode == "copy" || mode == "gemm", "invalid mode");
+    const bool run_gemm = mode == "gemm" || mode == "gemm28";
+    require(mode == "collective" || mode == "copy" || run_gemm, "invalid mode");
     std::array<int32_t, R> devices{}, physical{};
     std::array<HcclComm, R> comms{};
     CHECK(aclInit(nullptr));
@@ -288,9 +289,9 @@ int main(int argc, char **argv) {
         CHECK(aclrtSetDevice(devices[rank]));
         int blocks = Blocks;
         if (mode != "collective") {
-          block_limits[rank] = check_capacity(devices[rank], rank, mode == "gemm");
+          block_limits[rank] = check_capacity(devices[rank], rank, run_gemm);
           barrier.arrive_and_wait();
-          blocks = *std::min_element(block_limits.begin(), block_limits.end());
+          blocks = mode == "gemm28" ? 28 : *std::min_element(block_limits.begin(), block_limits.end());
         }
         uint32_t actual_rank{}, actual_size{};
         CHECK(HcclGetRankId(comms[rank], &actual_rank));
@@ -314,7 +315,7 @@ int main(int argc, char **argv) {
           auto launch = source_windows(comms[rank], rank);
           std::printf("rank=%d UB_MEM windows ready for all peers\n", rank);
           copy_probe(stream, dir, launch, barrier);
-          if (mode == "gemm") ag_gemm(stream, dir, launch, barrier, blocks);
+          if (run_gemm) ag_gemm(stream, dir, launch, barrier, blocks);
         }
         CHECK(aclrtDestroyStream(stream));
       } catch (const std::exception &e) {

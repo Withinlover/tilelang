@@ -402,7 +402,7 @@ precision, not peak performance or hardware overlap.
 
 GEMM processes **32 logical tiles per source shard**. The launcher queries
 each device, selects 32 mixed blocks only when all ranks expose at least
-32 AIC / 64 AIV, and otherwise uses the tested 28-block geometry (at least
+32 AIC / 64 AIV, and otherwise uses the 28-block geometry (at least
 28 AIC / 56 AIV) on all ranks. On the 28-group variant, blocks 0–3 also
 process tiles 28–31 using a second set of local ready flags. The pure AIV
 copy probe always launches exactly 32 blocks.
@@ -419,11 +419,13 @@ g++ -std=c++20 -pthread -O2 -Wall -Wextra -Werror \
 # Pick four healthy, low-load process-visible device IDs on one host.
 # Device-list order is the mesh rank order. The runner verifies that binding.
 export HCCL_BUFFSIZE=8 HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=30
+# Optional independent HCCL diagnostic, not a requirement of Get/Wait.
 timeout -k 5s 145s "$out/ag_gemm_mesh_runner" "$out" DEV0 DEV1 DEV2 DEV3 collective
-timeout -k 5s 145s "$out/ag_gemm_mesh_runner" "$out" DEV0 DEV1 DEV2 DEV3 gemm
+# Force 28 mixed blocks per rank; "gemm" instead selects from device capacity.
+timeout -k 5s 145s "$out/ag_gemm_mesh_runner" "$out" DEV0 DEV1 DEV2 DEV3 gemm28
 ```
 
-The `collective` mode uses only stock HCCL. The `gemm` mode first runs the
+The `collective` mode uses only stock HCCL. The `gemm` and `gemm28` modes first run the
 independent 2×2 logical-grid copy probe; it does not proceed on a mismatch.
 Run `copy` for only that probe. Every rank checks 32 tagged slices in the copy
 probe and, for GEMM, all 1,048,576 output elements against a CPU dot-product
