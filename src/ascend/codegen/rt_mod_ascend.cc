@@ -21,10 +21,12 @@ namespace codegen {
 
 namespace {
 
-std::string AscendCodeGen(IRModule mod) {
+std::string AscendCodeGen(IRModule mod, bool p0 = false, bool relaxed = false) {
   bool output_ssa = false;
   CodeGenTileLangAscend cg;
   cg.Init(output_ssa);
+  if (p0)
+    cg.EnableDistributedP0(relaxed);
   cg.SetEmitLineDirectives(tl::tl_config::EmitLineDirectivesEnabled());
 
   for (auto kv : mod->functions) {
@@ -134,6 +136,12 @@ ffi::Module BuildTileLangAscendWithoutCompile(IRModule mod, Target target) {
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
   refl::GlobalDef()
+      .def("target.source.tilelang_ascend_distributed_p0",
+           [](IRModule mod, bool relaxed) {
+             ICHECK_EQ(mod->functions.size(), 1U)
+                 << "Distributed P0 AOT exports exactly one device kernel";
+             return ffi::String(AscendCodeGen(mod, true, relaxed));
+           })
       .def("target.build.ascend", BuildTileLangAscend)
       .def("target.build.tilelang_ascend", BuildTileLangAscend)
       .def("target.build.tilelang_ascend_without_compile",

@@ -20,6 +20,11 @@ public:
   using CodeGenC::PrintType;
 
   void Init(bool output_ssa);
+  // Only the native source exporter may enable the AOT ABI.
+  void EnableDistributedP0(bool allow_relaxed) {
+    enable_distributed_p0_ = true;
+    allow_relaxed_p0_ = allow_relaxed;
+  }
   void AddFunction(const PrimFunc &f);
   void PrintFuncPrefix(std::ostream &os) final;
   void PrintType(DataType t, std::ostream &os) final; // NOLINT(*)
@@ -57,6 +62,8 @@ public:
   void PreFunctionBody(const PrimFunc &f) final;
 
 protected:
+  void EmitPreamble_(std::ostream &os) const final;
+
   // Scalarize vector math calls (like CUDA)
   void PrintCallExtern(Type ret_type, ffi::String global_symbol,
                        const ffi::Array<PrimExpr> &args, bool skip_first_arg,
@@ -110,6 +117,13 @@ private:
   int simdvf_helper_counter_{0};
   VFMode vf_mode_{VFMode::kNone};
 
+  bool enable_distributed_p0_{false};
+  bool allow_relaxed_p0_{false};
+  bool has_distributed_p0_{false};
+  bool inside_p0_vector_{false};
+  bool EmitDistributedP0_(const CallNode *op, std::ostream &os);
+  std::unordered_map<const VarNode *, size_t> p0_param_index_;
+
   bool has_gemm_l0_{false};
   bool has_gemm_l1_{false};
   bool has_gemm_l1_included_{false};
@@ -119,6 +133,7 @@ private:
   bool has_simd_inst_included_{false};
   bool has_gm_bypass_dcache_{false};
   bool has_gm_bypass_dcache_included_{false};
+  bool has_simt_math_included_{false};
   bool has_ascend_std_math_included_{false};
   bool has_philox_rng_{false};
   bool has_philox_rng_included_{false};
