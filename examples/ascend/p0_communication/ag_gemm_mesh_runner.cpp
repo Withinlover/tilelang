@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -117,7 +118,27 @@ Launch source_windows(HcclComm comm, int rank) {
   return launch;
 }
 
-void copy_probe(aclrtStream stream, const std::string &dir, Launch launch, std::barrier<> &barrier) {
+template <typename T, typename Fill>
+auto local_peer_windows(Launch &launch, size_t count, Fill fill) {
+  std::array<std::unique_ptr<Gm>, R> backing{};
+  auto &window = launch.windows[0];
+  window.bytes = count * sizeof(T);
+  std::vector<T> data(count);
+  for (int rank = 0; rank < R; ++rank) {
+    backing[rank] = std::make_unique<Gm>(window.bytes);
+    if (rank == launch.rank) {
+      window.local = reinterpret_cast<uint64_t>(backing[rank]->ptr);
+    } else {
+      fill(data.data(), rank);
+      h2d(backing[rank]->ptr, data.data(), window.bytes);
+      window.peer[rank] = reinterpret_cast<uint64_t>(backing[rank]->ptr);
+    }
+  }
+  return backing;
+}
+
+void copy_probe(aclrtStream stream, const std::string &dir, Launch launch, std::barrier<> &barrier,
+                bool local_only = false) {
   const int rank = launch.rank;
   const int transpose = rank % 2 * 2 + rank / 2;
   const int peer = (transpose + 2) % R;
@@ -127,7 +148,12 @@ void copy_probe(aclrtStream stream, const std::string &dir, Launch launch, std::
   std::array<int32_t, S> input{};
   std::array<int32_t, S + Pad> output{};
   output.fill(Sentinel);
-  for (int i = 0; i < S; ++i) input[i] = 100000 * (rank + 1) + i;
+  const auto fill = [](int32_t *data, int src) {
+    for (int i = 0; i < S; ++i) data[i] = 100000 * (src + 1) + i;
+  };
+  std::array<std::unique_ptr<Gm>, R> backing{};
+  if (local_only) backing = local_peer_windows<int32_t>(launch, S, fill);
+  fill(input.data(), rank);
   auto *local = reinterpret_cast<void *>(launch.windows[0].local);
   Gm out(sizeof(output)), record(sizeof(launch));
   h2d(local, input.data(), Bytes);
@@ -155,13 +181,19 @@ float w_value(int rank, int col, int k) {
   return static_cast<float>(static_cast<int>(((x * 0x85ebca6bu) >> 18) % 11) - 5);
 }
 
-void ag_gemm(aclrtStream stream, const std::string &dir, Launch launch, std::barrier<> &barrier) {
+void ag_gemm(aclrtStream stream, const std::string &dir, Launch launch, std::barrier<> &barrier,
+             bool local_only = false) {
   const int rank = launch.rank;
   const size_t InboxBytes = (R - 1) * InputBytes;
   constexpr size_t S = R * M * N;
   std::vector<float> input(M * K), weights(N * K), output(S + Pad, Canary);
-  for (int r = 0; r < M; ++r)
-    for (int k = 0; k < K; ++k) input[r * K + k] = a_value(rank, r, k);
+  const auto fill = [](float *data, int src) {
+    for (int r = 0; r < M; ++r)
+      for (int k = 0; k < K; ++k) data[r * K + k] = a_value(src, r, k);
+  };
+  std::array<std::unique_ptr<Gm>, R> backing{};
+  if (local_only) backing = local_peer_windows<float>(launch, M * K, fill);
+  fill(input.data(), rank);
   for (int c = 0; c < N; ++c)
     for (int k = 0; k < K; ++k) weights[c * K + k] = w_value(rank, c, k);
   Gm w(weights.size() * sizeof(float)), inbox(InboxBytes), out(output.size() * sizeof(float)), record(sizeof(launch));
@@ -191,11 +223,43 @@ void ag_gemm(aclrtStream stream, const std::string &dir, Launch launch, std::bar
   std::printf("rank=%d AllGather + GEMM PASS (%zu exact FP32 elements, 32 mixed blocks)\n", rank, S);
   barrier.arrive_and_wait();
 }
+void check_capacity(int device, int rank, bool mixed) {
+  int64_t cube{}, vector{};
+  CHECK(aclrtGetDeviceInfo(device, ACL_DEV_ATTR_CUBE_CORE_NUM, &cube));
+  CHECK(aclrtGetDeviceInfo(device, ACL_DEV_ATTR_VECTOR_CORE_NUM, &vector));
+  std::printf("rank=%d capacity: AIC=%lld AIV=%lld\n", rank,
+              static_cast<long long>(cube), static_cast<long long>(vector));
+  require(vector >= Blocks && (!mixed || (cube >= Blocks && vector >= 2 * Blocks)),
+          "device does not have capacity for the requested block geometry");
+}
+
+void local_probe(const std::string &dir, int device) {
+  CHECK(aclInit(nullptr));
+  CHECK(aclrtSetDevice(device));
+  check_capacity(device, 0, true);
+  aclrtStream stream{};
+  CHECK(aclrtCreateStream(&stream));
+  std::barrier barrier(1);
+  std::puts("Single-device diagnostic: all peer windows are local GM; no HCCL or inter-device transfer");
+  for (int rank = 0; rank < R; ++rank) {
+    Launch launch{};
+    launch.rank = rank;
+    launch.world = R;
+    copy_probe(stream, dir, launch, barrier, true);
+    ag_gemm(stream, dir, launch, barrier, true);
+  }
+  CHECK(aclrtDestroyStream(stream));
+  CHECK(aclFinalize());
+}
 }  // namespace
 
 int main(int argc, char **argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   try {
+    if (argc == 4 && std::string(argv[3]) == "local") {
+      local_probe(argv[1], std::stoi(argv[2]));
+      return 0;
+    }
     require(argc == 7, "usage: ag_gemm_mesh_runner <artifact-dir> <dev0> <dev1> <dev2> <dev3> <collective|copy|gemm>");
     const std::string dir = argv[1], mode = argv[6];
     require(mode == "collective" || mode == "copy" || mode == "gemm", "invalid mode");
@@ -213,20 +277,13 @@ int main(int argc, char **argv) {
     // CANN 9.1 refreshes the calling thread's device before InitAll.
     CHECK(aclrtSetDevice(devices[0]));
     CHECK(HcclCommInitAll(R, devices.data(), comms.data()));
+    std::puts("4-rank HCCL InitAll PASS");
     std::barrier barrier(R);
     std::array<std::thread, R> workers;
     for (int rank = 0; rank < R; ++rank) workers[rank] = std::thread([&, rank] {
       try {
         CHECK(aclrtSetDevice(devices[rank]));
-        if (mode != "collective") {
-          int64_t cube{}, vector{};
-          CHECK(aclrtGetDeviceInfo(devices[rank], ACL_DEV_ATTR_CUBE_CORE_NUM, &cube));
-          CHECK(aclrtGetDeviceInfo(devices[rank], ACL_DEV_ATTR_VECTOR_CORE_NUM, &vector));
-          std::printf("rank=%d capacity: AIC=%lld AIV=%lld\n", rank,
-                      static_cast<long long>(cube), static_cast<long long>(vector));
-          require(vector >= Blocks && (mode != "gemm" || (cube >= Blocks && vector >= 2 * Blocks)),
-                  "device does not have capacity for the requested block geometry");
-        }
+        if (mode != "collective") check_capacity(devices[rank], rank, mode == "gemm");
         uint32_t actual_rank{}, actual_size{};
         CHECK(HcclGetRankId(comms[rank], &actual_rank));
         CHECK(HcclGetRankSize(comms[rank], &actual_size));

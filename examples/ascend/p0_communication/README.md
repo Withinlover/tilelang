@@ -411,9 +411,9 @@ g++ -std=c++20 -pthread -O2 -Wall -Wextra -Werror \
 
 # Pick four healthy, low-load process-visible device IDs on one host.
 # Device-list order is the mesh rank order. The runner verifies that binding.
-export HCCL_BUFFSIZE=8 HCCL_CONNECT_TIMEOUT=45 HCCL_EXEC_TIMEOUT=25
-timeout -k 5s 65s "$out/ag_gemm_mesh_runner" "$out" DEV0 DEV1 DEV2 DEV3 collective
-timeout -k 5s 65s "$out/ag_gemm_mesh_runner" "$out" DEV0 DEV1 DEV2 DEV3 gemm
+export HCCL_BUFFSIZE=8 HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=30
+timeout -k 5s 145s "$out/ag_gemm_mesh_runner" "$out" DEV0 DEV1 DEV2 DEV3 collective
+timeout -k 5s 145s "$out/ag_gemm_mesh_runner" "$out" DEV0 DEV1 DEV2 DEV3 gemm
 ```
 
 The `collective` mode uses only stock HCCL. The `gemm` mode first runs the
@@ -421,3 +421,9 @@ independent 2×2 logical-grid copy probe; it does not proceed on a mismatch.
 Run `copy` for only that probe. Every rank checks 32 tagged slices in the copy
 probe and, for GEMM, all 1,048,576 output elements against a CPU dot-product
 reference, with an output tail canary in both cases.
+
+If the four-rank setup fails before launch, run the same binaries on one
+healthy device using `"$out/ag_gemm_mesh_runner" "$out" DEV0 local`. This uses
+four synthetic rank roles in sequence, with separate device-local GM windows
+in place of peer memory. It tests actual 32-block execution and precision,
+not HCCL, inter-device DMA, or communication/computation overlap.
