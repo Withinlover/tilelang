@@ -54,7 +54,15 @@ def prepare_distributed_p0(func, _mod, _ctx):
         detected = True
         # Rank/world/Work are scalars or opaque tokens. Only operands encoded
         # as tl.region are replaced. Remote wrappers and all effects survive.
-        args = [_lower_region(arg, remotely_mutable=name in {_PREFIX + "wait_until", _PREFIX + "wait_signal", _PREFIX + "schedule_poll"}) for arg in node.args]
+        mutates_remotely = name.removeprefix(_PREFIX) in {
+            "wait_until",
+            "wait_signal",
+            "hcomm_poll",
+            "hcomm_acquire",
+            "jetty_poll",
+            "jetty_acquire",
+        }
+        args = [_lower_region(arg, remotely_mutable=mutates_remotely) for arg in node.args]
         if all(a.same_as(b) for a, b in zip(args, node.args)):
             return None
         return tirx.Call(node.dtype, node.op, args, node.annotations, node.span)

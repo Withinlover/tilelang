@@ -8,7 +8,7 @@ import tvm
 from tvm import tirx
 
 from tilelang.ascend.transform.distributed_p0 import has_distributed_calls
-from tilelang.ascend.transform.distributed_jetty import lower_distributed_jetty, plan_distributed_jetty
+from tilelang.ascend.transform.distributed_jetty import lower_distributed_hcomm_to_jetty, lower_distributed_to_hcomm
 from tilelang.backend.module import create_backend_context
 from tilelang.contrib import bisheng
 from tilelang.engine.lower import _prepare_device_codegen_mod, lower_to_host_device_ir
@@ -67,18 +67,15 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
         jetty_requires_validation = False
 
         def visit(node):
-            nonlocal jetty_requires_validation
             if not isinstance(node, tirx.Call) or not isinstance(node.op, tvm.ir.Op):
                 return
             name = node.op.name
             if name.startswith("tl.distributed.") and name.split(".")[-1] not in {"rank", "world_size", "region", "remote", "get", "wait"}:
                 unsupported.add(name)
-            if name.startswith("tl.distributed.schedule_"):
-                if not jetty:
-                    raise ValueError("Explicit Jetty schedules require backend='jetty'")
-                jetty_requires_validation = True
-            if name in {"tl.distributed.get", "tl.distributed.wait_signal", "tl.distributed.signal_epoch"}:
-                jetty_requires_validation |= name == "tl.distributed.get" or len(node.args) > 2
+            if not jetty and name.startswith("tl.distributed.jetty_"):
+                raise ValueError("Explicit Jetty schedules require backend='jetty'")
+            if not jetty and name.startswith("tl.distributed.hcomm_"):
+                raise ValueError("Hcomm channel operations require backend='jetty' in this pilot")
             if (mesh or jetty) and name == "tl.distributed.remote":
                 region = node.args[0]
                 for i, param in enumerate(kernel.params):
@@ -104,7 +101,21 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
         else:
             build = tvm.get_global_func("target.source.tilelang_ascend_distributed_p0")
             if jetty:
-                device = lower_distributed_jetty(plan_distributed_jetty(device))
+                device = lower_distributed_hcomm_to_jetty(lower_distributed_to_hcomm(device))
+                (lowered_kernel,) = device.functions.values()
+
+                def check_target_feature(node):
+                    nonlocal jetty_requires_validation
+                    if isinstance(node, tirx.Call) and isinstance(node.op, tvm.ir.Op):
+                        jetty_requires_validation |= node.op.name in {
+                            "tl.distributed.jetty_read",
+                            "tl.distributed.jetty_release",
+                            "tl.distributed.jetty_acquire",
+                            "tl.distributed.jetty_commit_batch",
+                            "tl.distributed.jetty_wait_transport",
+                        }
+
+                tirx.stmt_functor.post_order_visit(lowered_kernel.body, check_target_feature)
             source = str(build(device, allow_relaxed_polling))
         if ub_mem:
             include = "<tl_templates/ascend/distributed_p0.h>"

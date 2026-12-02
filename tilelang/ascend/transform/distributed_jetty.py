@@ -1,7 +1,8 @@
-"""Plan TD operations, then legalize the plan to a two-rank AIV Jetty.
+"""Lower peer-level TD through shared channel TIR to the Jetty target.
 
-Run after ordinary Ascend lowering, on a single device PrimFunc. This pilot
-does not infer a queue topology or allow opaque legacy AIN polling.
+The passes run on the device PrimFunc after ordinary Ascend lowering.
+Explicit Jetty work enters target TIR directly, and is verified before
+automatic publication is inserted into the same physical queue.
 """
 
 from tvm import ir, tirx
@@ -9,62 +10,84 @@ from tvm import ir, tirx
 from .distributed_p0 import _op_name, _PREFIX
 
 
-def _call(name, dtype, args, span=None):
-    return tirx.Call(dtype, ir.Op.get(_PREFIX + name), list(args), span=span)
+def _call(name, dtype, args, span=None, annotations=None):
+    return tirx.Call(dtype, ir.Op.get(_PREFIX + name), list(args), annotations, span)
 
 
 def _rewrite_call(node, name):
-    return _call(name, node.dtype, node.args, node.span)
+    return _call(name, node.dtype, node.args, node.span, node.annotations)
 
 
-_PLAN = {
-    "get": "plan_read",
-    "put": "plan_write",
-    "wait": "plan_wait",
-    "signal_epoch": "plan_publish",
-    "wait_signal": "plan_receive",
-    "schedule_enqueue_write": "plan_enqueue_write",
-    "schedule_commit": "plan_commit_batch",
-    "schedule_enqueue_read": "plan_enqueue_read",
-    "schedule_enqueue_signal": "plan_enqueue_signal",
-    "schedule_wait": "plan_wait_transport",
-    "schedule_release": "plan_release",
-    "schedule_poll": "plan_poll",
-    "schedule_acquire": "plan_acquire",
+def _stmt(name, *args, span=None):
+    return tirx.Evaluate(_call(name, "void", args, span))
+
+
+def _name(node):
+    return _op_name(node).removeprefix(_PREFIX)
+
+
+_DESCRIPTORS = {"region", "remote", "rank", "world_size"}
+_TRANSFER = {"get": "hcomm_read", "put": "hcomm_write"}
+_HCOMM_SUBMIT = {"hcomm_read": "jetty_read", "hcomm_write": "jetty_write", "hcomm_notify": "jetty_signal"}
+_HCOMM_EFFECTS = {
+    "hcomm_wait_visible": "jetty_wait",
+    "hcomm_wait_transport": "jetty_wait_transport",
+    "hcomm_release": "jetty_release",
+    "hcomm_poll": "jetty_poll",
+    "hcomm_acquire": "jetty_acquire",
 }
+_STAGED = set(_HCOMM_SUBMIT.values())
+_EXPLICIT_JETTY = _STAGED | {"jetty_commit_batch", "jetty_wait_transport", "jetty_release", "jetty_poll", "jetty_acquire"}
+_TARGET_JETTY = _EXPLICIT_JETTY | {"jetty_commit", "jetty_wait"}
 
 
-_STAGED_TARGET = {"plan_enqueue_write": "jetty_write", "plan_enqueue_read": "jetty_read", "plan_enqueue_signal": "jetty_signal"}
-_EXPLICIT_EFFECTS = {
-    "plan_wait_transport": "jetty_wait_transport",
-    "plan_release": "jetty_release",
-    "plan_poll": "jetty_poll",
-    "plan_acquire": "jetty_acquire",
-}
+def _verify_stage(body, allowed, stage):
+    def visit(node):
+        name = _op_name(node)
+        if name.startswith(_PREFIX) and _name(node) not in allowed:
+            raise ValueError(f"{stage}: unsupported or misplaced communication op {_name(node)}")
+
+    tirx.stmt_functor.post_order_visit(body, visit)
 
 
-@tirx.transform.prim_func_pass(opt_level=0, name="tl.PlanDistributedJetty")
-def plan_distributed_jetty(func, _mod, _ctx):
-    """The plan keeps region effects and all dependency tokens explicit."""
+@tirx.transform.prim_func_pass(opt_level=0, name="tl.LowerDistributedToHcomm")
+def lower_distributed_to_hcomm(func, _mod, _ctx):
+    """Expand TD protocols into the same channel effects emitted by TD.hcomm."""
 
     def rewrite(node):
-        name = _op_name(node)
-        if not name.startswith(_PREFIX):
-            return None
-        op = name.removeprefix(_PREFIX)
-        if op in {"region", "remote", "rank", "world_size"}:
-            return None
-        if op not in _PLAN:
-            raise ValueError(f"Jetty does not accept legacy or unplanned TD op {op}")
-        return _rewrite_call(node, _PLAN[op])
+        if isinstance(node, tirx.Bind):
+            call = node.value
+            name = _name(call)
+            if name in _TRANSFER:
+                return tirx.Bind(node.var, _rewrite_call(call, _TRANSFER[name]), call.span)
+            if name == "signal_epoch":
+                slot, epoch, *deps = call.args
+                notify = tirx.Bind(node.var, _call("hcomm_notify", call.dtype, (slot, epoch), call.span), call.span)
+                if deps:
+                    return tirx.SeqStmt([_stmt("hcomm_release", slot, *deps, span=call.span), notify])
+                return notify
+        if isinstance(node, tirx.Evaluate):
+            call = node.value
+            name = _name(call)
+            if name == "wait":
+                return tirx.Evaluate(_rewrite_call(call, "hcomm_wait_visible"), call.span)
+            if name == "wait_signal":
+                slot, epoch, *payloads = call.args
+                poll = _stmt("hcomm_poll", slot, epoch, span=call.span)
+                return tirx.SeqStmt([poll, *(_stmt("hcomm_acquire", r, span=call.span) for r in payloads)]) if payloads else poll
+        return None
 
-    body = tirx.stmt_functor.ir_transform(func.body, None, rewrite, ["tirx.Call"])
-    _verify_explicit_batches(body)
+    body = tirx.stmt_functor.ir_transform(func.body, None, rewrite, ["tirx.Bind", "tirx.Evaluate"])
+    _verify_stage(body, _DESCRIPTORS | _HCOMM_SUBMIT.keys() | _HCOMM_EFFECTS.keys() | _EXPLICIT_JETTY, "Hcomm TIR")
     return func.with_body(body)
 
 
 def _verify_explicit_batches(body):
-    """Each explicit batch is one straight-line, closed schedule."""
+    """Keep each explicit batch a contiguous, closed schedule on the P0 SQ.
+
+    A new auto-submit cannot ring a doorbell between one of these staged WQEs
+    and its commit: ringing the doorbell publishes the entire staged prefix.
+    """
     verified = set()
 
     def visit(node):
@@ -72,13 +95,11 @@ def _verify_explicit_batches(body):
             return
         staged = []
         for stmt in node.seq:
-            if isinstance(stmt, tirx.Bind) and _op_name(stmt.value).removeprefix(_PREFIX) in _STAGED_TARGET:
+            if isinstance(stmt, tirx.Bind) and _name(stmt.value) in _STAGED:
                 staged.append(stmt)
-            elif isinstance(stmt, tirx.Evaluate) and _op_name(stmt.value) == _PREFIX + "plan_commit_batch":
+            elif isinstance(stmt, tirx.Evaluate) and _name(stmt.value) == "jetty_commit_batch":
                 args = stmt.value.args
-                if not 1 <= len(args) <= 8 or len(args) != len(staged) or any(
-                    not var.same_as(bind.var) for var, bind in zip(args, staged)
-                ):
+                if not 1 <= len(args) <= 8 or len(args) != len(staged) or any(not var.same_as(bind.var) for var, bind in zip(args, staged)):
                     raise ValueError("Jetty commit must cover every staged request once in enqueue order")
                 verified.update(x.value for x in staged)
                 verified.add(stmt.value)
@@ -91,57 +112,33 @@ def _verify_explicit_batches(body):
     tirx.stmt_functor.post_order_visit(body, visit)
 
     def check(node):
-        if _op_name(node).removeprefix(_PREFIX) in {*_STAGED_TARGET, "plan_commit_batch"} and node not in verified:
+        if _name(node) in _STAGED | {"jetty_commit_batch"} and node not in verified:
             raise ValueError("Jetty staged requests and commit must be statements in the same block")
 
     tirx.stmt_functor.post_order_visit(body, check)
 
 
-@tirx.transform.prim_func_pass(opt_level=0, name="tl.LowerDistributedJetty")
-def lower_distributed_jetty(func, _mod, _ctx):
-    """Publish ordinary requests immediately; preserve explicit batch boundaries."""
-
-    def stmt(name, *args):
-        return tirx.Evaluate(_call("jetty_" + name, "void", args))
+@tirx.transform.prim_func_pass(opt_level=0, name="tl.LowerDistributedHcommToJetty")
+def lower_distributed_hcomm_to_jetty(func, _mod, _ctx):
+    """Select Jetty execution for channel TIR and retain user commit boundaries."""
+    _verify_explicit_batches(func.body)
 
     def rewrite(node):
         if isinstance(node, tirx.Bind):
-            name = _op_name(node.value).removeprefix(_PREFIX)
-            call = node.value
-            if name in {"plan_read", "plan_write"}:
-                op = "jetty_read" if name == "plan_read" else "jetty_write"
-                return tirx.SeqStmt([tirx.Bind(node.var, _rewrite_call(call, op)), stmt("commit", node.var)])
-            if name in _STAGED_TARGET:
-                return tirx.Bind(node.var, _rewrite_call(call, _STAGED_TARGET[name]))
-            if name == "plan_publish":
-                slot, epoch, *deps = call.args
-                # Release is a distinct target command, not a generic CQ wait.
+            op = _HCOMM_SUBMIT.get(_name(node.value))
+            if op is not None:
                 return tirx.SeqStmt(
                     [
-                        *([stmt("release", slot, *deps)] if deps else []),
-                        tirx.Bind(node.var, _call("jetty_signal", call.dtype, (slot, epoch), call.span)),
-                        stmt("commit", node.var),
+                        tirx.Bind(node.var, _rewrite_call(node.value, op), node.value.span),
+                        _stmt("jetty_commit", node.var, span=node.value.span),
                     ]
                 )
         if isinstance(node, tirx.Evaluate):
-            name = _op_name(node.value).removeprefix(_PREFIX)
-            if name == "plan_commit_batch":
-                return tirx.Evaluate(_rewrite_call(node.value, "jetty_commit_batch"))
-            if name in _EXPLICIT_EFFECTS:
-                return tirx.Evaluate(_rewrite_call(node.value, _EXPLICIT_EFFECTS[name]))
-            if name == "plan_wait":
-                return tirx.Evaluate(_rewrite_call(node.value, "jetty_wait"))
-            if name == "plan_receive":
-                slot, epoch, *payloads = node.value.args
-                seq = [stmt("poll", slot, epoch), *(stmt("acquire", region) for region in payloads)]
-                return tirx.SeqStmt(seq) if len(seq) > 1 else seq[0]
+            op = _HCOMM_EFFECTS.get(_name(node.value))
+            if op is not None:
+                return tirx.Evaluate(_rewrite_call(node.value, op), node.value.span)
         return None
 
     body = tirx.stmt_functor.ir_transform(func.body, None, rewrite, ["tirx.Bind", "tirx.Evaluate"])
-
-    def check(node):
-        if _op_name(node).startswith(_PREFIX + "plan_"):
-            raise ValueError("Jetty plans require statement-position communication and bound requests")
-
-    tirx.stmt_functor.post_order_visit(body, check)
+    _verify_stage(body, _DESCRIPTORS | _TARGET_JETTY, "Jetty target TIR")
     return func.with_body(body).with_attr("tl.distributed.jetty", True)

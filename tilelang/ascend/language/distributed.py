@@ -1,4 +1,4 @@
-"""Ascend P0 communication DSL and experimental Jetty scheduling controls.
+"""AIN-style peer operations, Hcomm transfer controls and Jetty scheduling.
 
 All lengths and indices are in elements. HCCL handles, physical addresses,
 memory ordering implementation and request lowering do not belong in this IR.
@@ -19,7 +19,7 @@ from .kernel import Kernel as LocalKernel, MixedKernel
 
 from tilelang.utils.language import to_buffer_region, to_tile_region
 
-__all__ = ["Kernel", "rank", "world_size", "remote", "put", "get", "wait", "signal", "wait_signal", "jetty"]
+__all__ = ["Kernel", "rank", "world_size", "remote", "put", "get", "wait", "signal", "wait_signal", "hcomm", "jetty"]
 
 _DATA_DTYPES = {"int32", "float32"}
 
@@ -29,6 +29,11 @@ class _Remote:
     region: tirx.BufferRegion
     peer: tirx.PrimExpr
     is_signal: bool
+
+
+@dataclass(frozen=True)
+class _Channel:
+    peer: tirx.PrimExpr
 
 
 @dataclass(frozen=True)
@@ -183,7 +188,7 @@ def put(src, remote_dst):
     return _write("put", src, remote_dst)
 
 
-_JETTY_STAGED = {"schedule_enqueue_write", "schedule_enqueue_read", "schedule_enqueue_signal"}
+_JETTY_STAGED = {"jetty_write", "jetty_read", "jetty_signal"}
 
 
 class _Jetty:
@@ -192,19 +197,19 @@ class _Jetty:
     @staticmethod
     def enqueue_write(src, remote_dst):
         """Stage a Write WQE without ringing the doorbell."""
-        return _write("schedule_enqueue_write", src, remote_dst)
+        return _write("jetty_write", src, remote_dst)
 
     @staticmethod
     def enqueue_read(remote_src, dst):
         """Stage a READ WQE. Commit, wait and acquire before consuming dst."""
-        return _read("schedule_enqueue_read", remote_src, dst)
+        return _read("jetty_read", remote_src, dst)
 
     @staticmethod
     def enqueue_signal(remote_signal, epoch):
         """Stage an inline uint64 generation write; no implicit release."""
         ref = _remote(remote_signal, signal=True)
         epoch = _integer(epoch, "uint64", "signal epoch", 1, 2**64 - 1)
-        return _submit("schedule_enqueue_signal", _operand(ref, "w"), epoch, peer=ref.peer)
+        return _submit("jetty_signal", _operand(ref, "w"), epoch, peer=ref.peer)
 
     @staticmethod
     def wait(work):
@@ -212,7 +217,7 @@ class _Jetty:
         work = _unwrap(work)
         if not isinstance(work, _Work) or work.kind not in _JETTY_STAGED:
             raise TypeError("TD.jetty.wait expects a Jetty enqueue request")
-        _T.evaluate(_call("schedule_wait", "void", work.token))
+        _T.evaluate(_call("jetty_wait_transport", "void", work.token))
 
     @staticmethod
     def release(remote_signal, *writes):
@@ -221,14 +226,14 @@ class _Jetty:
         writes = _write_dependencies(ref, writes)
         if not writes:
             raise ValueError("TD.jetty.release requires at least one write")
-        _T.evaluate(_call("schedule_release", "void", _operand(ref, "w"), *(w.token for w in writes)))
+        _T.evaluate(_call("jetty_release", "void", _operand(ref, "w"), *(w.token for w in writes)))
 
     @staticmethod
     def poll(local_signal, epoch):
         """Wait for the exact generation; does not acquire payload."""
         slot = _region(local_signal, signal=True)
         epoch = _integer(epoch, "uint64", "signal epoch", 1, 2**64 - 1)
-        _T.evaluate(_call("schedule_poll", "void", to_tile_region(slot, "r"), epoch))
+        _T.evaluate(_call("jetty_poll", "void", to_tile_region(slot, "r"), epoch))
 
     @staticmethod
     def acquire(*regions):
@@ -237,7 +242,7 @@ class _Jetty:
             raise ValueError("TD.jetty.acquire requires at least one local data region")
         for value in regions:
             region = _region(_unwrap(value), signal=False)
-            _T.evaluate(_call("schedule_acquire", "void", to_tile_region(region, "r")))
+            _T.evaluate(_call("jetty_acquire", "void", to_tile_region(region, "r")))
 
     @staticmethod
     def commit(*works):
@@ -252,7 +257,7 @@ class _Jetty:
         analyzer = arith.Analyzer()
         if any(not analyzer.can_prove(w.peer == works[0].peer) for w in works[1:]):
             raise ValueError("TD.jetty.commit requires requests to the same peer")
-        _T.evaluate(_call("schedule_commit", "void", *(w.token for w in works)))
+        _T.evaluate(_call("jetty_commit_batch", "void", *(w.token for w in works)))
 
 
 jetty = _Jetty()
@@ -303,8 +308,8 @@ def _write_dependencies(ref, after):
     works = tuple(_unwrap(w) for w in after) if isinstance(after, tuple) else (_unwrap(after),)
     analyzer = arith.Analyzer()
     for work in works:
-        if not isinstance(work, _Work) or work.kind not in {"put", "schedule_enqueue_write"}:
-            raise TypeError("TD.signal(after=...) expects TD.put or TD.jetty.enqueue_write requests")
+        if not isinstance(work, _Work) or work.kind not in {"put", "hcomm_write", "jetty_write"}:
+            raise TypeError("TD.signal(after=...) expects TD.put, TD.hcomm.write or TD.jetty.enqueue_write requests")
         if not analyzer.can_prove(work.peer == ref.peer):
             raise ValueError("TD.signal dependencies must target the same rank as the signal")
     if len({w.token for w in works}) != len(works):
@@ -338,6 +343,80 @@ def wait_signal(local_signal, epoch, *, acquire=()):
     regions = [to_tile_region(_region(_unwrap(value), signal=False), "r") for value in payloads]
     epoch = _integer(epoch, "uint64", "signal epoch", 1, 2**64 - 1)
     _T.evaluate(_call("wait_signal", "void", to_tile_region(slot, "r"), epoch, *regions))
+
+
+class _Hcomm:
+    """CommRW-style channel operations; no physical SQ/CQ or doorbell control.
+
+    For this pilot there is one logical channel per peer. All operations use
+    the same Work and registered-region descriptors as the other DSL levels.
+    """
+
+    @staticmethod
+    def channel(peer):
+        """Select the logical channel to peer, not a hardware queue ID."""
+        return _T.meta_var(_Channel(_integer(peer, "int32", "peer", 0, 2**31 - 1)))
+
+    @staticmethod
+    def remote(region, *, channel):
+        """Bind a registered window to a logical channel."""
+        channel = _unwrap(channel)
+        if not isinstance(channel, _Channel):
+            raise TypeError("Expected a TD.hcomm.channel(...)")
+        return remote(region, peer=channel.peer)
+
+    @staticmethod
+    def write(src, remote_dst):
+        """Submit a channel write and return its Work."""
+        return _write("hcomm_write", src, remote_dst)
+
+    @staticmethod
+    def read(remote_src, dst):
+        """Submit a channel read and return its Work."""
+        return _read("hcomm_read", remote_src, dst)
+
+    @staticmethod
+    def wait(work):
+        """Wait for transport completion; a read still requires acquire."""
+        work = _unwrap(work)
+        if not isinstance(work, _Work):
+            raise TypeError("TD.hcomm.wait expects a Work returned by a TD submission")
+        _T.evaluate(_call("hcomm_wait_transport", "void", work.token))
+
+    @staticmethod
+    def release(remote_signal, *writes):
+        """Order writes to this channel before publishing a notification."""
+        ref = _remote(remote_signal, signal=True)
+        writes = _write_dependencies(ref, writes)
+        if not writes:
+            raise ValueError("TD.hcomm.release requires at least one write")
+        _T.evaluate(_call("hcomm_release", "void", _operand(ref, "w"), *(w.token for w in writes)))
+
+    @staticmethod
+    def notify(remote_signal, epoch):
+        """Submit an inline generation notification, without implicit release."""
+        ref = _remote(remote_signal, signal=True)
+        epoch = _integer(epoch, "uint64", "signal epoch", 1, 2**64 - 1)
+        return _submit("hcomm_notify", _operand(ref, "w"), epoch, peer=ref.peer)
+
+    @staticmethod
+    def poll(local_signal, epoch):
+        """Wait for an exact generation without acquiring payload."""
+        slot = _region(local_signal, signal=True)
+        epoch = _integer(epoch, "uint64", "signal epoch", 1, 2**64 - 1)
+        _T.evaluate(_call("hcomm_poll", "void", to_tile_region(slot, "r"), epoch))
+
+    @staticmethod
+    def acquire(*regions):
+        """Make clean, exclusively owned local data visible after completion."""
+        if not regions:
+            raise ValueError("TD.hcomm.acquire requires at least one local data region")
+        for value in regions:
+            region = _region(_unwrap(value), signal=False)
+            _T.evaluate(_call("hcomm_acquire", "void", to_tile_region(region, "r")))
+
+
+hcomm = _Hcomm()
 
 
 def _legacy_wait_until(signal, *, value):

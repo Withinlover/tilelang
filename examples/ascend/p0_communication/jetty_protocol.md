@@ -7,19 +7,31 @@ the Jetty launch ABI.
 
 ## Three TIR levels
 
-1. Semantic: `get`, `put`, `wait`, `signal` (IR: `signal_epoch`), and
-   `wait_signal`. A signal writes an exact uint64 generation and carries no
-   payload. It accepts zero requests, one Put Work, or a static tuple of Put
-   Work to the same rank. `wait_signal` accepts zero or more local regions to
-   acquire. Its exact-generation wait is not a threshold wait.
-2. Plan: retains the read/write regions, explicit join of Put requests,
-   and receive-side acquire regions. It runs after the normal device passes.
-3. Jetty target: enqueue read/write/inline signal, publish SQ entries, wait on
-   CQ, release prior writes and poll/acquire local regions. The initial policy
-   rings the doorbell per request (does not serialize the two Puts on CQ).
-   One conservative CQ drain may complete more requests than just the
-   dependencies. Each dependency is still verified. This is not a
-   performance-optimized batch lowering.
+| Level | DSL entry | Compiler contract |
+| --- | --- | --- |
+| Peer/window (AIN style) | `TD.get/put/wait/signal/wait_signal` | Describes data movement and protocol dependencies between ranks without choosing an SQ or knowing the CQ. |
+| Channel (CommRW style) | `TD.hcomm.channel/remote/read/write/wait/release/notify/poll/acquire` | Controls channel transfer, ordering, notification and visibility. The backend chooses submission policy. |
+| Queue (Jetty style) | `TD.jetty.enqueue_*/commit/wait/release/poll/acquire` | Emits Jetty target TIR directly. The caller owns the explicit enqueue/commit boundary. |
+
+After ordinary Ascend device passes, `LowerDistributedToHcomm` rewrites
+Get/Put to the same Hcomm Read/Write TIR used by direct channel calls.
+It expands `signal(after=...)` into Release (if there are dependencies) and
+Notify, and `wait_signal(acquire=...)` into an exact-generation Poll followed
+by Acquire on each listed region. A signal only writes an inline uint64
+generation; it never copies payload. Dependent writes may come from any
+layer but must use distinct Work tokens and the same peer. `TD.wait` retains
+the visible-completion contract (including acquire for Read);
+`TD.hcomm.wait` and `TD.jetty.wait` only wait for transport completion.
+
+`LowerDistributedHcommToJetty` selects enqueue and publication commands
+for channel transfers and notify, and lowers completion, release, poll and
+acquire to Jetty target TIR. The explicit Jetty commands join at that same
+level. Both routes share the same Ascend C generator, AOT ABI and runtime.
+A channel is logical: today it is identified by the peer in the remote
+descriptor, not by a vendor channel handle or physical queue index. The pilot
+uses immediate publication for automatic Work; a conservative CQ drain may
+complete more than one Work. Neither native Hcomm code generation, vendor
+BatchHandle, atomics nor automatic batching is implemented here.
 
 One AIV, two ranks, one exclusively owned UBC_CTP queue and one registered GM
 allocation per rank. Window entries are offsets into that allocation. Inputs
@@ -92,7 +104,7 @@ TD.wait_signal(Flag[64], epoch, acquire=(Inbox[0:128], Inbox[128:256]))
 
 Run the same fixture with `--batch-writes` to select this schedule. The
 explicit requests retain their region effects through the normal Ascend
-passes. The late planner validates a closed straight-line batch of 1–8
+passes. Before automatic publication is inserted, the Jetty lowering validates a closed straight-line batch of 1–8
 consecutive writes to the same peer. The lowering uses the same
 `jetty_write` target command as ordinary Put, but emits one
 `jetty_commit_batch` (one doorbell for nonempty payload), rather than a
@@ -102,10 +114,8 @@ Both schedules share the same AOT launch record and runner. The batch
 entry point requires the Jetty backend and the experimental compile flag.
 
 This intentionally does not expose arbitrary WQE fields, raw addresses,
-cross-block scheduling or shared/multiple queues. The same extension
-pattern could accept a separate Hcomm-level schedule into the planner, but
-Hcomm channel/batch handles and queue ownership would require their own
-legality checks and have not been implemented or hardware-tested here.
+cross-block scheduling or shared/multiple queues. Native Hcomm channel and
+batch handles would require separate legality and ownership checks.
 
 On 950PR cards 5 and 7 under CANN 9.3.0, both the ordinary Put path and
 the explicit batch path compiled to device AIBIN and passed every
@@ -118,7 +128,7 @@ fixture; it is not a throughput measurement.
 The experimental `TD.jetty` namespace now exposes three staged request
 kinds, `enqueue_write`, `enqueue_read`, and `enqueue_signal`. A straight-line
 batch can mix independent requests for one peer and publishes them with
-`commit(*works)`, one doorbell for nonempty payload. The planner rejects
+`commit(*works)`, one doorbell for nonempty payload. The compiler rejects
 partial/reordered commits, missing commits, and intervening statements
 between staged requests and commit. It is not a protocol verifier.
 
@@ -143,3 +153,17 @@ The all-explicit fixture passed on both ranks on 950PR (visible device
 IDs 4 and 6, CANN 9.3.0), with zero warmed, ordinary, bypass, or Get
 mismatches. This is correctness coverage for one exclusive queue; queue
 wrap-around stress and throughput are not covered by this run.
+
+## Mixed three-layer protocol
+
+Use the same fixture with `--mixed-layers` and the same host runner. The
+fixture writes the first shard with `TD.put` and the second with
+`TD.hcomm.write`. Both Work tokens feed one `TD.signal(after=...)`.
+The receiver waits, acquires, checks ordinary and bypass-loaded payloads,
+then sends an acknowledgement before the next epoch. The final pull uses
+`TD.jetty.enqueue_read → commit → wait → acquire`.
+
+All three entrances may be used in one kernel. But a single SQ doorbell
+publishes the entire staged prefix: enqueue and explicit commit must be
+contiguous in the same block. An automatic TD or Hcomm submit while a Jetty
+batch is staged is therefore rejected before lowering adds any auto-commit.

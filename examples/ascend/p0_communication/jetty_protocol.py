@@ -8,9 +8,26 @@ from tilelang.ascend.distributed.codegen import compile_device, export_source
 from tilelang.ascend.language import distributed as TD
 
 
-def make_jetty_protocol(*, batch_writes=False):
+def make_jetty_protocol(*, batch_writes=False, mixed_layers=False):
+    if batch_writes and mixed_layers:
+        raise ValueError("Choose either explicit batch writes or the mixed-layer protocol")
     write = TD.jetty.enqueue_write if batch_writes else TD.put
     commit = TD.jetty.commit if batch_writes else lambda *_: None
+    write_second = TD.hcomm.write if mixed_layers else write
+
+    @T.macro
+    def explicit_pull(Src, Pull, peer):
+        rd = TD.jetty.enqueue_read(TD.remote(Src[1, :], peer=peer), Pull)
+        TD.jetty.commit(rd)
+        TD.jetty.wait(rd)
+        TD.jetty.acquire(Pull)
+
+    @T.macro
+    def automatic_pull(Src, Pull, peer):
+        rd = TD.get(TD.remote(Src[1, :], peer=peer), Pull)
+        TD.wait(rd)
+
+    pull = explicit_pull if mixed_layers else automatic_pull
 
     @T.prim_func
     def jetty_protocol(
@@ -22,6 +39,7 @@ def make_jetty_protocol(*, batch_writes=False):
     ):
         with T.Kernel(1):
             peer = 1 - TD.rank()
+            ch = TD.hcomm.channel(peer)
             Out[7, 0] = 1
             for r in T.serial(2):
                 epoch = T.Cast("uint64", r) * T.uint64(4294967296) + T.uint64(1)
@@ -35,7 +53,7 @@ def make_jetty_protocol(*, batch_writes=False):
                 TD.wait_signal(Flag[0], epoch)
                 Out[7, 0] = r * 10 + 3
                 wr0 = write(Src[r, 0:128], TD.remote(Inbox[0:128], peer=peer))
-                wr1 = write(Src[r, 128:256], TD.remote(Inbox[128:256], peer=peer))
+                wr1 = write_second(Src[r, 128:256], TD.hcomm.remote(Inbox[128:256], channel=ch))
                 commit(wr0, wr1)
                 ready = TD.signal(TD.remote(Flag[64], peer=peer), epoch, after=(wr0, wr1))
                 TD.wait(ready)
@@ -50,8 +68,7 @@ def make_jetty_protocol(*, batch_writes=False):
                 Out[7, 0] = r * 10 + 6
                 TD.wait_signal(Flag[128], epoch)
                 Out[7, 0] = r * 10 + 7
-            get = TD.get(TD.remote(Src[1, :], peer=peer), Pull)
-            TD.wait(get)
+            pull(Src, Pull, peer)
             Out[7, 0] = 90
             for i in T.serial(256):
                 Out[6, i] = Pull[i]
@@ -66,9 +83,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
     parser.add_argument("--compile", action="store_true")
-    parser.add_argument("--batch-writes", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--batch-writes", action="store_true")
+    modes.add_argument("--mixed-layers", action="store_true")
     args = parser.parse_args()
-    art = export_source(make_jetty_protocol(batch_writes=args.batch_writes), backend="jetty")
+    art = export_source(make_jetty_protocol(batch_writes=args.batch_writes, mixed_layers=args.mixed_layers), backend="jetty")
     assert art.device_params == ("Flag", "Inbox", "Out", "Pull", "Src")
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "jetty_protocol.asc").write_text(art.source)
