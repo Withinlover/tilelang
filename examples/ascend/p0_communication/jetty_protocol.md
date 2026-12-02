@@ -112,3 +112,34 @@ the explicit batch path compiled to device AIBIN and passed every
 two-generation and Get check on both ranks using the same runner. This
 confirms schedule control and equivalent protocol behavior for this
 fixture; it is not a throughput measurement.
+
+## Explicit read, inline signal, and visibility controls
+
+The experimental `TD.jetty` namespace now exposes three staged request
+kinds, `enqueue_write`, `enqueue_read`, and `enqueue_signal`. A straight-line
+batch can mix independent requests for one peer and publishes them with
+`commit(*works)`, one doorbell for nonempty payload. The planner rejects
+partial/reordered commits, missing commits, and intervening statements
+between staged requests and commit. It is not a protocol verifier.
+
+`TD.jetty.wait(work)` waits for transport completion but does not acquire
+payload. For Read, follow it with `TD.jetty.acquire(dst)` before an ordinary
+load, or use `TD.wait(work)` instead, which retains automatic acquire.
+`TD.jetty.release(remote_slot, *writes)` orders committed writes before
+a later notification but does not update the slot. Publish a dependent
+ready generation separately after release. `TD.jetty.poll(slot, epoch)`
+checks an exact generation but does not acquire payload; use explicit
+`acquire(*regions)` afterwards. The caller owns payload/flag correspondence
+and reuse, and must supply exclusively owned, clean, aligned cache lines.
+
+Use `python examples/ascend/p0_communication/jetty_explicit_protocol.py
+build/jetty-explicit --compile` to build the all-explicit fixture with the
+same launch record and runner. It checks two generations, two payload
+writes per batch, exact-width signals, warmed-cache visibility, and two
+Read WQEs in one batch. Arbitrary WQE fields, multiple queues, multi-SGE,
+atomics, notify and inter-node or mixed-core execution are not covered.
+
+The all-explicit fixture passed on both ranks on 950PR (visible device
+IDs 4 and 6, CANN 9.3.0), with zero warmed, ordinary, bypass, or Get
+mismatches. This is correctness coverage for one exclusive queue; queue
+wrap-around stress and throughput are not covered by this run.

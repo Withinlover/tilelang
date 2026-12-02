@@ -97,9 +97,13 @@ public:
     published_ = through;
   }
 
-  __aicore__ void WaitCompletion(Work &work) {
+  __aicore__ void WaitTransport(Work work) {
     CheckPublished(work);
     DrainThrough(work.seq);
+  }
+
+  __aicore__ void WaitCompletion(Work &work) {
+    WaitTransport(work);
     if (work.kind == kRead && !work.acquired) {
       Acquire(work.local);
       work.acquired = true;

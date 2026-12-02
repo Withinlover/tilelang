@@ -73,7 +73,7 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
             name = node.op.name
             if name.startswith("tl.distributed.") and name.split(".")[-1] not in {"rank", "world_size", "region", "remote", "get", "wait"}:
                 unsupported.add(name)
-            if name in {"tl.distributed.schedule_enqueue_write", "tl.distributed.schedule_commit"}:
+            if name.startswith("tl.distributed.schedule_"):
                 if not jetty:
                     raise ValueError("Explicit Jetty schedules require backend='jetty'")
                 jetty_requires_validation = True

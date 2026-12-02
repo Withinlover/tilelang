@@ -183,6 +183,9 @@ def put(src, remote_dst):
     return _write("put", src, remote_dst)
 
 
+_JETTY_STAGED = {"schedule_enqueue_write", "schedule_enqueue_read", "schedule_enqueue_signal"}
+
+
 class _Jetty:
     """Experimental Jetty schedule controls; uses the current rank's one SQ."""
 
@@ -192,30 +195,79 @@ class _Jetty:
         return _write("schedule_enqueue_write", src, remote_dst)
 
     @staticmethod
+    def enqueue_read(remote_src, dst):
+        """Stage a READ WQE. Commit, wait and acquire before consuming dst."""
+        return _read("schedule_enqueue_read", remote_src, dst)
+
+    @staticmethod
+    def enqueue_signal(remote_signal, epoch):
+        """Stage an inline uint64 generation write; no implicit release."""
+        ref = _remote(remote_signal, signal=True)
+        epoch = _integer(epoch, "uint64", "signal epoch", 1, 2**64 - 1)
+        return _submit("schedule_enqueue_signal", _operand(ref, "w"), epoch, peer=ref.peer)
+
+    @staticmethod
+    def wait(work):
+        """Wait for transport completion only; does not acquire payload."""
+        work = _unwrap(work)
+        if not isinstance(work, _Work) or work.kind not in _JETTY_STAGED:
+            raise TypeError("TD.jetty.wait expects a Jetty enqueue request")
+        _T.evaluate(_call("schedule_wait", "void", work.token))
+
+    @staticmethod
+    def release(remote_signal, *writes):
+        """Order committed writes before later publication. Does not signal."""
+        ref = _remote(remote_signal, signal=True)
+        writes = _write_dependencies(ref, writes)
+        if not writes:
+            raise ValueError("TD.jetty.release requires at least one write")
+        _T.evaluate(_call("schedule_release", "void", _operand(ref, "w"), *(w.token for w in writes)))
+
+    @staticmethod
+    def poll(local_signal, epoch):
+        """Wait for the exact generation; does not acquire payload."""
+        slot = _region(local_signal, signal=True)
+        epoch = _integer(epoch, "uint64", "signal epoch", 1, 2**64 - 1)
+        _T.evaluate(_call("schedule_poll", "void", to_tile_region(slot, "r"), epoch))
+
+    @staticmethod
+    def acquire(*regions):
+        """Acquire exclusively owned clean cache lines after CQ or poll."""
+        if not regions:
+            raise ValueError("TD.jetty.acquire requires at least one local data region")
+        for value in regions:
+            region = _region(_unwrap(value), signal=False)
+            _T.evaluate(_call("schedule_acquire", "void", to_tile_region(region, "r")))
+
+    @staticmethod
     def commit(*works):
-        """Ring one doorbell for consecutive staged writes, in enqueue order."""
+        """Ring one doorbell for consecutive staged requests, in enqueue order."""
         works = tuple(_unwrap(w) for w in works)
         if not 1 <= len(works) <= 8:
-            raise ValueError("TD.jetty.commit expects 1 to 8 staged writes")
-        if any(not isinstance(w, _Work) or w.kind != "schedule_enqueue_write" for w in works):
-            raise TypeError("TD.jetty.commit expects TD.jetty.enqueue_write requests")
+            raise ValueError("TD.jetty.commit expects 1 to 8 staged requests")
+        if any(not isinstance(w, _Work) or w.kind not in _JETTY_STAGED for w in works):
+            raise TypeError("TD.jetty.commit expects Jetty enqueue requests")
         if len({w.token for w in works}) != len(works):
             raise ValueError("Duplicate TD.jetty.commit request")
         analyzer = arith.Analyzer()
         if any(not analyzer.can_prove(w.peer == works[0].peer) for w in works[1:]):
-            raise ValueError("TD.jetty.commit requires writes to the same peer")
+            raise ValueError("TD.jetty.commit requires requests to the same peer")
         _T.evaluate(_call("schedule_commit", "void", *(w.token for w in works)))
 
 
 jetty = _Jetty()
 
 
-def get(remote_src, dst):
-    """Submit a read; wait on the returned Work before consuming dst."""
+def _read(name, remote_src, dst):
     ref = _remote(remote_src, signal=False)
     dst = _region(dst, signal=False)
     _match(ref.region, dst)
-    return _submit("get", _operand(ref, "r"), to_tile_region(dst, "w"))
+    return _submit(name, _operand(ref, "r"), to_tile_region(dst, "w"), peer=ref.peer)
+
+
+def get(remote_src, dst):
+    """Submit a read; wait on the returned Work before consuming dst."""
+    return _read("get", remote_src, dst)
 
 
 def wait(work):
@@ -246,15 +298,7 @@ def _legacy_signal(remote_signal, *, value=1):
     return _submit("signal", _operand(ref, "rw"), _counter(value, increment=True))
 
 
-def signal(remote_signal, epoch, *, after=()):
-    """Publish a generation without moving payload.
-
-    ``after`` is one write Work or a static tuple of write Work to the same
-    peer. Explicit Jetty writes must have been committed first.
-    All writes must be remotely ordered before this notification. Slot reuse
-    requires a separate consumer acknowledgement and is not implied here.
-    """
-    ref = _remote(remote_signal, signal=True)
+def _write_dependencies(ref, after):
     after = _unwrap(after)
     works = tuple(_unwrap(w) for w in after) if isinstance(after, tuple) else (_unwrap(after),)
     analyzer = arith.Analyzer()
@@ -265,6 +309,19 @@ def signal(remote_signal, epoch, *, after=()):
             raise ValueError("TD.signal dependencies must target the same rank as the signal")
     if len({w.token for w in works}) != len(works):
         raise ValueError("Duplicate TD.signal dependency")
+    return works
+
+
+def signal(remote_signal, epoch, *, after=()):
+    """Publish a generation without moving payload.
+
+    ``after`` is one write Work or a static tuple of write Work to the same
+    peer. Explicit Jetty writes must have been committed first.
+    All writes must be remotely ordered before this notification. Slot reuse
+    requires a separate consumer acknowledgement and is not implied here.
+    """
+    ref = _remote(remote_signal, signal=True)
+    works = _write_dependencies(ref, after)
     epoch = _integer(epoch, "uint64", "signal epoch", 1, 2**64 - 1)
     return _submit("signal_epoch", _operand(ref, "w"), epoch, *(w.token for w in works), peer=ref.peer)
 

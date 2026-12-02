@@ -25,6 +25,21 @@ _PLAN = {
     "wait_signal": "plan_receive",
     "schedule_enqueue_write": "plan_enqueue_write",
     "schedule_commit": "plan_commit_batch",
+    "schedule_enqueue_read": "plan_enqueue_read",
+    "schedule_enqueue_signal": "plan_enqueue_signal",
+    "schedule_wait": "plan_wait_transport",
+    "schedule_release": "plan_release",
+    "schedule_poll": "plan_poll",
+    "schedule_acquire": "plan_acquire",
+}
+
+
+_STAGED_TARGET = {"plan_enqueue_write": "jetty_write", "plan_enqueue_read": "jetty_read", "plan_enqueue_signal": "jetty_signal"}
+_EXPLICIT_EFFECTS = {
+    "plan_wait_transport": "jetty_wait_transport",
+    "plan_release": "jetty_release",
+    "plan_poll": "jetty_poll",
+    "plan_acquire": "jetty_acquire",
 }
 
 
@@ -57,27 +72,27 @@ def _verify_explicit_batches(body):
             return
         staged = []
         for stmt in node.seq:
-            if isinstance(stmt, tirx.Bind) and _op_name(stmt.value) == _PREFIX + "plan_enqueue_write":
+            if isinstance(stmt, tirx.Bind) and _op_name(stmt.value).removeprefix(_PREFIX) in _STAGED_TARGET:
                 staged.append(stmt)
             elif isinstance(stmt, tirx.Evaluate) and _op_name(stmt.value) == _PREFIX + "plan_commit_batch":
                 args = stmt.value.args
                 if not 1 <= len(args) <= 8 or len(args) != len(staged) or any(
                     not var.same_as(bind.var) for var, bind in zip(args, staged)
                 ):
-                    raise ValueError("Jetty commit must cover every staged write once in enqueue order")
+                    raise ValueError("Jetty commit must cover every staged request once in enqueue order")
                 verified.update(x.value for x in staged)
                 verified.add(stmt.value)
                 staged.clear()
             elif staged:
-                raise ValueError("Jetty staged writes require a contiguous enqueue/commit batch in one block")
+                raise ValueError("Jetty staged requests require a contiguous enqueue/commit batch in one block")
         if staged:
-            raise ValueError("Jetty staged writes require a matching commit in the same block")
+            raise ValueError("Jetty staged requests require a matching commit in the same block")
 
     tirx.stmt_functor.post_order_visit(body, visit)
 
     def check(node):
-        if _op_name(node) in {_PREFIX + "plan_enqueue_write", _PREFIX + "plan_commit_batch"} and node not in verified:
-            raise ValueError("Jetty staged writes and commit must be statements in the same block")
+        if _op_name(node).removeprefix(_PREFIX) in {*_STAGED_TARGET, "plan_commit_batch"} and node not in verified:
+            raise ValueError("Jetty staged requests and commit must be statements in the same block")
 
     tirx.stmt_functor.post_order_visit(body, check)
 
@@ -96,8 +111,8 @@ def lower_distributed_jetty(func, _mod, _ctx):
             if name in {"plan_read", "plan_write"}:
                 op = "jetty_read" if name == "plan_read" else "jetty_write"
                 return tirx.SeqStmt([tirx.Bind(node.var, _rewrite_call(call, op)), stmt("commit", node.var)])
-            if name == "plan_enqueue_write":
-                return tirx.Bind(node.var, _rewrite_call(call, "jetty_write"))
+            if name in _STAGED_TARGET:
+                return tirx.Bind(node.var, _rewrite_call(call, _STAGED_TARGET[name]))
             if name == "plan_publish":
                 slot, epoch, *deps = call.args
                 # Release is a distinct target command, not a generic CQ wait.
@@ -112,6 +127,8 @@ def lower_distributed_jetty(func, _mod, _ctx):
             name = _op_name(node.value).removeprefix(_PREFIX)
             if name == "plan_commit_batch":
                 return tirx.Evaluate(_rewrite_call(node.value, "jetty_commit_batch"))
+            if name in _EXPLICIT_EFFECTS:
+                return tirx.Evaluate(_rewrite_call(node.value, _EXPLICIT_EFFECTS[name]))
             if name == "plan_wait":
                 return tirx.Evaluate(_rewrite_call(node.value, "jetty_wait"))
             if name == "plan_receive":
