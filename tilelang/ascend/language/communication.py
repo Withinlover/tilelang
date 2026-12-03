@@ -1,6 +1,8 @@
 """Public Ascend communication DSL. Semantic levels share the same TIR."""
 
-from tvm import arith
+from dataclasses import dataclass
+
+from tvm import arith, tirx
 from tvm.script import tirx as _T
 
 from . import distributed as _impl
@@ -9,7 +11,7 @@ from .distributed import get, put, rank, remote, signal, wait_signal, world_size
 __all__ = (
     "rank", "world_size", "remote", "get", "put", "wait", "signal",
     "wait_signal", "channel", "read", "write", "release", "notify",
-    "poll", "acquire",
+    "poll", "acquire", "queue", "enqueue_read", "enqueue_write", "enqueue_signal", "commit",
 )
 
 
@@ -30,21 +32,75 @@ def wait(work):
         raise TypeError("T.wait does not accept this communication Work kind")
 
 
+@dataclass(frozen=True)
+class _Queue:
+    slot: int
+    owner: int
+
+
+@dataclass(frozen=True)
+class _BoundChannel:
+    peer: tirx.PrimExpr
+    queue: _Queue
+
+
+def queue(slot, *, owner, exclusive=True):
+    """Declare a logical exclusive queue; EP2 v1 supports only AIV 0 / slot 0."""
+    if type(slot) is not int or type(owner) is not int or type(exclusive) is not bool:
+        raise TypeError("T.queue requires static integer slot and owner, and bool exclusive")
+    if (slot, owner, exclusive) != (0, 0, True):
+        raise NotImplementedError("EP2 Jetty ABI supports only exclusive slot 0 on AIV 0")
+    return _T.meta_var(_Queue(slot, owner))
+
+
 def channel(peer, *, queue=None):
     """Select a logical peer channel; this does not reserve a physical SQ."""
-    if queue is not None:
-        raise NotImplementedError("explicit queue binding is not available on this backend yet")
-    return _impl.hcomm.channel(peer)
+    ch = _impl._unwrap(_impl.hcomm.channel(peer))
+    if queue is None:
+        return _T.meta_var(ch)
+    q = _impl._unwrap(queue)
+    if not isinstance(q, _Queue):
+        raise TypeError("queue must be a T.queue handle")
+    return _T.meta_var(_BoundChannel(ch.peer, q))
 
 
-def _channel_region(ch, region, *, signal=False):
+def _channel_region(ch, region, *, signal=False, explicit=False):
     ch = _impl._unwrap(ch)
-    if not isinstance(ch, _impl._Channel):
+    if not isinstance(ch, (_impl._Channel, _BoundChannel)):
         raise TypeError("expected a T.channel handle")
+    if explicit and not isinstance(ch, _BoundChannel):
+        raise TypeError("enqueue requires a T.channel bound to a T.queue")
+    if not explicit and isinstance(ch, _BoundChannel):
+        raise NotImplementedError("a bound T.channel currently supports explicit enqueue only")
     ref = _impl._remote(region, signal=signal)
     if not arith.Analyzer().can_prove(ch.peer == ref.peer):
         raise ValueError("channel peer must match the remote region peer")
     return region
+
+
+def enqueue_read(ch, remote_src, dst):
+    """Stage a read on the channel's queue; issue it with T.commit(q)."""
+    return _impl.jetty.enqueue_read(_channel_region(ch, remote_src, explicit=True), dst)
+
+
+def enqueue_write(ch, src, remote_dst):
+    """Stage a write on the channel's queue."""
+    return _impl.jetty.enqueue_write(src, _channel_region(ch, remote_dst, explicit=True))
+
+
+def enqueue_signal(ch, remote_flag, epoch):
+    """Stage a notification without implying any payload ordering."""
+    return _impl.jetty.enqueue_signal(_channel_region(ch, remote_flag, signal=True, explicit=True), epoch)
+
+
+def commit(q):
+    """Publish the staged prefix of the single supported logical queue."""
+    q = _impl._unwrap(q)
+    if not isinstance(q, _Queue):
+        raise TypeError("T.commit expects a T.queue handle")
+    # The verifier replaces the static slot with the exact SSA Work sequence
+    # before lowering to target TIR. Legacy commits carry Work vars directly.
+    _T.evaluate(_impl._call("jetty_commit_batch", "void", tirx.const(q.slot, "int32")))
 
 
 def read(ch, remote_src, dst):

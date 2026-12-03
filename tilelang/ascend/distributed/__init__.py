@@ -14,6 +14,7 @@ from collections.abc import Callable
 
 from ._hccl import ROOT_INFO_BYTES, Hccl
 from ._jetty import InitConfig, JettyKernel, JettyWindow, JettyWork, _JettyWorld
+from ._mesh import Mesh as MeshContext
 from ._mesh import MeshBuffer, MeshWork, compile_mesh, finalize_mesh, init_mesh as _init_mesh, load_mesh, require_no_standalone_mesh
 
 __all__ = [
@@ -132,7 +133,7 @@ def init(*, stream=None, config=None):
             if not isinstance(config, InitConfig):
                 raise TypeError("Expected a dist.InitConfig")
             _world = _JettyWorld(_launch, config, stream)
-            return
+            return _world
         if _launch.tensor_from_address is None:
             raise ValueError("Legacy initialization requires a tensor importer")
         native = Hccl()
@@ -166,8 +167,10 @@ def _active():
     return _world
 
 
-def _allocate(shape, dtype, *, signal):
+def _allocate(shape, dtype, *, signal, ctx=None):
     with _lock:
+        if ctx is not None and ctx is not _world:
+            raise ValueError("Expected the active dist.init context")
         if isinstance(_world, _JettyWorld):
             return _world.allocate(shape, "uint64" if signal else dtype)
         world = _active()
@@ -199,11 +202,15 @@ def _allocate(shape, dtype, *, signal):
         return tensor
 
 
-def alloc_window(shape, dtype, *, mesh=None):
+def alloc_window(shape, dtype, *, ctx=None, mesh=None):
     """Allocate a peer-visible window. Legacy callers allocate in matching rank order."""
+    if ctx is not None and mesh is not None:
+        raise TypeError("Specify ctx or mesh, not both")
+    if isinstance(ctx, MeshContext):
+        mesh, ctx = ctx, None
     if mesh is not None:
         return mesh._buffer(shape, dtype, shared=True)
-    return _allocate(shape, dtype, signal=False)
+    return _allocate(shape, dtype, signal=False, ctx=ctx)
 
 
 def alloc_local(shape, dtype, *, mesh):
@@ -211,19 +218,32 @@ def alloc_local(shape, dtype, *, mesh):
     return mesh._buffer(shape, dtype, shared=False)
 
 
-def launch(kernel, *args, mesh=None):
+def launch(kernel, *args, ctx=None, stream=None, mesh=None):
     """Enqueue an AOT kernel on the selected Host backend."""
+    if ctx is not None and mesh is not None:
+        raise TypeError("Specify ctx or mesh, not both")
+    if isinstance(ctx, MeshContext):
+        mesh, ctx = ctx, None
     if mesh is not None:
+        if stream is not None:
+            raise ValueError("The mesh backend uses owned streams")
         return mesh._launch(kernel, args)
     with _lock:
         if not isinstance(_world, _JettyWorld):
             raise ValueError("Provide mesh= or initialize the opt-in CTP backend")
-        return _world.launch(kernel, args)
+        error = None
+        if ctx is not None and ctx is not _world:
+            error = "Expected the active dist.init context"
+        elif stream is not None:
+            error = "The EP2 CTP backend uses an owned ACL stream"
+        return _world.launch(kernel, args, launch_error=error)
 
 
-def alloc_signal(shape):
+def alloc_signal(shape, *, ctx=None):
     """Allocate a symmetric uint64 window with zero-initialized counters."""
-    return _allocate(shape, "uint64", signal=True)
+    if isinstance(ctx, MeshContext):
+        raise NotImplementedError("signal is not supported by the UB_MEM Pull-only mesh backend")
+    return _allocate(shape, "uint64", signal=True, ctx=ctx)
 
 
 class _Host:
@@ -315,12 +335,18 @@ def close(resource):
         del world.resources[id(resource)]
 
 
-def finalize(*, mesh=None):
+def finalize(*, ctx=None, mesh=None):
     """Drain local work, free owned windows, and destroy an owned communicator."""
     global _world
+    if ctx is not None and mesh is not None:
+        raise TypeError("Specify ctx or mesh, not both")
+    if isinstance(ctx, MeshContext):
+        mesh, ctx = ctx, None
     if mesh is not None:
         return finalize_mesh(mesh)
     with _lock:
+        if ctx is not None and ctx is not _world:
+            raise ValueError("Expected the active dist.init context")
         if isinstance(_world, _JettyWorld):
             _world.close()
             _world = None

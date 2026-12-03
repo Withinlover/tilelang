@@ -49,12 +49,12 @@ def run(rank, peer, library, aibin, rounds):
         root = peer.recv()
 
     dist.configure_hccl(rank=rank, world_size=2, root_info=root)
-    dist.init(config=dist.InitConfig("ubc_ctp", "hccl_comm", "per_peer", library, agree))
-    flag = dist.alloc_signal((192,))
-    inbox = dist.alloc_window((256,), "int32")
-    out = dist.alloc_window((8, 256), "int32")
-    pull = dist.alloc_window((256,), "int32")
-    src = dist.alloc_window((2, 256), "int32")
+    ctx = dist.init(config=dist.InitConfig("ubc_ctp", "hccl_comm", "per_peer", library, agree))
+    flag = dist.alloc_signal((192,), ctx=ctx)
+    inbox = dist.alloc_window((256,), "int32", ctx=ctx)
+    out = dist.alloc_window((8, 256), "int32", ctx=ctx)
+    pull = dist.alloc_window((256,), "int32", ctx=ctx)
+    src = dist.alloc_window((2, 256), "int32", ctx=ctx)
     windows = (flag, inbox, out, pull, src)
     kernel = dist.JettyKernel(aibin, tuple((w.shape, w.dtype) for w in windows))
     for i in range(rounds):
@@ -64,7 +64,7 @@ def run(rank, peer, library, aibin, rounds):
         for window in (inbox, out, pull):
             window.copy_from(struct.pack("<i", -1777) * (window.nbytes // 4))
         src.copy_from(struct.pack("<512i", *(local + e * 1000 + j for e in range(2) for j in range(256))))
-        work = dist.launch(kernel, *windows)
+        work = dist.launch(kernel, *windows, ctx=ctx)
         dist.wait(work)
         dist.wait(work)
         raw = struct.unpack("<2048i", out.to_bytes())
@@ -80,7 +80,7 @@ def run(rank, peer, library, aibin, rounds):
 
     for window in windows:
         dist.close(window)
-    dist.finalize()
+    dist.finalize(ctx=ctx)
     try:
         dist.wait(work)
     except ValueError:

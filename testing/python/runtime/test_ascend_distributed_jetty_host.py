@@ -122,4 +122,54 @@ def test_launch_layout_disagreement_never_enqueues(configure, tmp_path):
     with pytest.raises(ValueError, match="live window"):
         dist.launch(kernel, data)
     dist.finalize()
-    assert configure.calls == ["open", "load", "close"]
+    assert configure.calls == ["open", "close"]
+
+
+def test_explicit_context(configure, tmp_path):
+    ctx = dist.init(config=config())
+    signal = dist.alloc_signal((1,), ctx=ctx)
+    data = dist.alloc_window((16,), "int32", ctx=ctx)
+    elf = tmp_path / "fixture.aibin"
+    elf.write_bytes(b"fake")
+    kernel = dist.JettyKernel(elf, (((1,), "uint64"), ((16,), "int32")))
+    dist.wait(dist.launch(kernel, signal, data, ctx=ctx))
+    dist.finalize(ctx=ctx)
+    assert configure.calls == ["open", "load", "launch", "sync", "close"]
+
+
+def test_local_failure_blocks_both_ranks_before_binary_load(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from types import SimpleNamespace
+
+    natives = [FakeNative(None) for _ in range(2)]
+    barrier = Barrier(2, timeout=4)
+    values = [None, None]
+
+    def allgather(rank, tag, value):
+        values[rank] = (tag, value)
+        barrier.wait()
+        assert all(k == tag for k, _ in values)
+        snapshot = [v for _, v in values]
+        barrier.wait()
+        return snapshot
+
+    def load_native(self):
+        self.native = natives[self.rank]
+
+    monkeypatch.setattr(_jetty._JettyWorld, "_load_native", load_native)
+    elf = tmp_path / "test.aibin"
+    elf.write_bytes(b"fixture")
+    kernel = dist.JettyKernel(elf, (((16,), "int32"),))
+
+    def run(rank):
+        local = SimpleNamespace(rank=rank, size=2, root_info=bytes(dist.ROOT_INFO_BYTES))
+        w = _jetty._JettyWorld(local, config(lambda tag, value: allgather(rank, tag, value)), None)
+        data = w.allocate((16 if rank == 0 else 8,), "int32")
+        with pytest.raises(RuntimeError, match="disagree at preflight"):
+            w.launch(kernel, (data,))
+        w.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(run, (0, 1))) == [None, None]
+    assert [n.calls for n in natives] == [["open", "close"], ["open", "close"]]

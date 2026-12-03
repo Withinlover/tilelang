@@ -67,3 +67,59 @@ def test_channel_mismatch_is_rejected():
             with T.Kernel(1):
                 w = T.read(T.channel(1), T.remote(src, peer=0), dst)
                 T.wait(w)
+
+
+def test_explicit_queue_commits_one_batch_and_wait_does_not_acquire():
+    @T.prim_func
+    def both(src: T.Tensor((128,), "int32"), dst: T.Tensor((128,), "int32")):
+        with T.Kernel(1):
+            q = T.queue(0, owner=0)
+            ch = T.channel(1, queue=q)
+            r = T.enqueue_read(ch, T.remote(src[:64], peer=1), dst[:64])
+            s = T.enqueue_read(ch, T.remote(src[64:], peer=1), dst[64:])
+            T.commit(q)
+            T.wait(r)
+            T.wait(s)
+            T.acquire(dst)
+
+    source = export_source(both, backend="jetty").source
+    assert source.count(".EnqueueRead(") == 2
+    assert source.count(".PublishBatch(") == 1
+    assert ".WaitCompletion(" not in source
+    assert source.index(".PublishBatch(") < source.index(".WaitTransport(") < source.index(".Acquire(")
+
+
+def test_queue_batch_cannot_be_published_by_an_automatic_submit():
+    @T.prim_func
+    def bad(src: T.Tensor((64,), "int32"), dst: T.Tensor((64,), "int32")):
+        with T.Kernel(1):
+            q = T.queue(0, owner=0)
+            ch = T.channel(1, queue=q)
+            r = T.enqueue_read(ch, T.remote(src, peer=1), dst)
+            w = T.get(T.remote(src, peer=1), dst)
+            T.commit(q)
+            T.wait(r)
+            T.wait(w)
+
+    with pytest.raises(ValueError, match="contiguous enqueue/commit"):
+        export_source(bad, backend="jetty")
+
+
+def test_rejects_unbound_queue_and_unsupported_owner():
+    with pytest.raises(NotImplementedError, match="AIV 0"):
+        T.queue(0, owner=1)
+    with pytest.raises(Exception, match="bound to a T.queue"):
+        @T.prim_func
+        def bad(src: T.Tensor((64,), "int32"), dst: T.Tensor((64,), "int32")):
+            with T.Kernel(1):
+                T.enqueue_read(T.channel(1), T.remote(src, peer=1), dst)
+
+
+def test_v2_ep2_litmus_reuses_existing_host_abi():
+    from examples.ascend.p0_communication.jetty_v2_protocol import jetty_protocol
+
+    art = export_source(jetty_protocol, backend="jetty")
+    assert art.device_params == ("Flag", "Inbox", "Out", "Pull", "Src")
+    assert art.source.count(".PublishBatch(") == 2
+    assert art.source.count(".WaitCompletion(") == 1
+    assert art.source.count(".WaitTransport(") == 4

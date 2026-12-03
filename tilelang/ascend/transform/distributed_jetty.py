@@ -89,6 +89,7 @@ def _verify_explicit_batches(body):
     and its commit: ringing the doorbell publishes the entire staged prefix.
     """
     verified = set()
+    resolved = {}
 
     def visit(node):
         if not isinstance(node, tirx.SeqStmt):
@@ -99,6 +100,11 @@ def _verify_explicit_batches(body):
                 staged.append(stmt)
             elif isinstance(stmt, tirx.Evaluate) and _name(stmt.value) == "jetty_commit_batch":
                 args = stmt.value.args
+                if len(args) == 1 and isinstance(args[0], tirx.IntImm):
+                    if args[0].value != 0:
+                        raise ValueError("EP2 Jetty only binds queue slot 0")
+                    args = [bind.var for bind in staged]
+                    resolved[stmt.value] = args
                 if not 1 <= len(args) <= 8 or len(args) != len(staged) or any(not var.same_as(bind.var) for var, bind in zip(args, staged)):
                     raise ValueError("Jetty commit must cover every staged request once in enqueue order")
                 verified.update(x.value for x in staged)
@@ -116,12 +122,13 @@ def _verify_explicit_batches(body):
             raise ValueError("Jetty staged requests and commit must be statements in the same block")
 
     tirx.stmt_functor.post_order_visit(body, check)
+    return resolved
 
 
 @tirx.transform.prim_func_pass(opt_level=0, name="tl.LowerDistributedHcommToJetty")
 def lower_distributed_hcomm_to_jetty(func, _mod, _ctx):
     """Select Jetty execution for channel TIR and retain user commit boundaries."""
-    _verify_explicit_batches(func.body)
+    resolved = _verify_explicit_batches(func.body)
 
     def rewrite(node):
         if isinstance(node, tirx.Bind):
@@ -134,6 +141,8 @@ def lower_distributed_hcomm_to_jetty(func, _mod, _ctx):
                     ]
                 )
         if isinstance(node, tirx.Evaluate):
+            if node.value in resolved:
+                return _stmt("jetty_commit_batch", *resolved[node.value], span=node.value.span)
             op = _HCOMM_EFFECTS.get(_name(node.value))
             if op is not None:
                 return tirx.Evaluate(_rewrite_call(node.value, op), node.value.span)

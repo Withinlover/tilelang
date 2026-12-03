@@ -103,6 +103,7 @@ class _JettyWorld:
         self.windows = set()
         self.work = None
         self.kernel = None
+        self.kernel_image = None
         self.failed = False
         self.closed = False
         self.native = None
@@ -190,7 +191,9 @@ class _JettyWorld:
             self.native.check(self.native.copy(self.handle, win.offset, buffer, win.nbytes, src is not None), "copy")
             return buffer.raw if src is None else None
 
-    def launch(self, kernel, args):
+    def _validate_launch(self, kernel, args, launch_error=None):
+        if launch_error is not None:
+            raise ValueError(launch_error)
         self.require(idle=True)
         if not isinstance(kernel, JettyKernel) or not 0 < len(args) <= _MAX_PARAMS:
             raise ValueError("Expected a private CTP AIBIN and 1 to 16 windows")
@@ -201,9 +204,34 @@ class _JettyWorld:
             raise ValueError("CTP window shapes, dtypes or order don't match the kernel ABI")
         if self.kernel is not None and self.kernel != kernel:
             raise ValueError("This CTP spike reuses only one loaded binary per context")
+        return tuple((win.offset, win.shape, win.dtype) for win in args)
+
+    def launch(self, kernel, args, *, launch_error=None):
+        # All ranks participate even if one cannot resolve its local bindings.
+        # Never raise locally while a healthy peer advances to load or launch.
+        candidate = None
+        elf = None
+
+        def validate():
+            nonlocal candidate, elf
+            layout = self._validate_launch(kernel, args, launch_error)
+            if self.kernel is None:
+                elf = Path(kernel.path).read_bytes()
+                image = sha256(elf).hexdigest()
+            else:
+                image = self.kernel_image
+            candidate = (image, kernel.symbol, layout, self.kernel is None)
+
+        failure = None
+        try:
+            validate()
+        except Exception as exc:
+            failure = exc
+        self.agree("preflight", None if failure is None else str(failure))
+        if failure is not None:
+            raise failure
+        self.agree("launch", candidate)
         if self.kernel is None:
-            elf = Path(kernel.path).read_bytes()
-            self.agree("binary", (sha256(elf).hexdigest(), kernel.symbol))
             error = self.capture(
                 lambda: self.native.check(self.native.load(self.handle, elf, len(elf), kernel.symbol.encode()), "load binary")
             )
@@ -215,8 +243,7 @@ class _JettyWorld:
                 self.failed = True
                 raise
             self.kernel = kernel
-        layout = tuple((win.offset, win.shape, win.dtype) for win in args)
-        self.agree("launch", layout)
+            self.kernel_image = candidate[0]
         offsets = (_U * len(args))(*(win.offset for win in args))
         sizes = (_U * len(args))(*(win.nbytes for win in args))
         self.native.check(self.native.launch(self.handle, offsets, sizes, len(args)), "launch")
