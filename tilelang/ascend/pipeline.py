@@ -61,7 +61,7 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.LegalizeNegativeIndex()(mod)
     mod = prepare_distributed_p0(mod)
     # The local scheduler does not model remote Ready/ACK or Work edges.
-    # Keep TD PrimFuncs on the existing manual route; siblings still take
+    # Keep distributed PrimFuncs on the existing manual route; siblings still take
     # the original auto-schedule path, even in the same IRModule.
     has_ordered = any(preserves_order(func) for func in mod.functions.values() if isinstance(func, tirx.PrimFunc))
     if has_ordered and target_is_pto(target):

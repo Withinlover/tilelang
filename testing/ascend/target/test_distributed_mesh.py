@@ -1,13 +1,14 @@
 """Compile-only and validation tests for the experimental distributed launch."""
+
 import runpy
 from pathlib import Path
 
 import pytest
 from tvm.error import InternalError
 
+from tilelang.ascend import distributed as dist
 from tilelang.ascend import language as T
 from tilelang.ascend.distributed.codegen import compile_device, export_source
-from tilelang.ascend.language import distributed as TD
 from tilelang.contrib import bisheng
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "examples/ascend/p0_communication/ag_gemm_mesh.py"
@@ -21,15 +22,15 @@ def cases():
 
 @pytest.mark.parametrize("shape", [(0,), (-1, 4), (), [4], (2, 2, 2), (True,), (2.0,)])
 def test_rejects_invalid_mesh(shape):
-    with pytest.raises(ValueError, match="static extents"):
-        with TD.Kernel(mesh=shape, blocks=32):
-            pytest.fail("invalid mesh accepted")
+    with pytest.raises(ValueError, match="static extents"), T.Kernel(mesh=shape, blocks=32):
+        pytest.fail("invalid mesh accepted")
 
 
 def test_mesh_launch_metadata_and_copy_offsets(cases):
     source = export_source(cases["mesh_copy"], backend=BACKEND)
     assert source.mesh_shape == (2, 2) and source.blocks == 32
     assert not source.relaxed_polling
+    assert source.remote_params == (0,) and not source.mixed
     assert source.window_params == (0, 1) and source.device_params == ("A", "Out")
     assert "distributed_mesh_abi.h" in source.source
     assert "tl_p0_context(tl_p0_launch, 4)" in source.source
@@ -42,6 +43,7 @@ def test_mixed_kernel_local_and_remote_gemm(cases):
     source = export_source(cases["make_ag_gemm_mesh"](), backend=BACKEND)
     assert source.mesh_shape == (4,) and source.blocks == 32
     assert source.device_params == ("A", "Inbox", "Out", "W")
+    assert source.remote_params == (0,) and source.mixed
     code = source.source
     assert "__mix__(1, 2)" in code
     assert code.count("GemmConservative<") == 2
@@ -60,8 +62,8 @@ def test_rejects_invalid_export(cases):
 
     @T.prim_func
     def bad_mesh_size(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
-        with TD.Kernel(mesh=(1,), blocks=1) as (rank, bx):
-            TD.wait(TD.get(TD.remote(A, peer=rank + 1 + bx), B))
+        with T.Kernel(mesh=(1,), blocks=1) as (rank, bx):
+            T.wait(T.get(T.remote(A, peer=rank + 1 + bx), B))
 
     with pytest.raises(ValueError, match="2 to 16 ranks"):
         export_source(bad_mesh_size, backend=BACKEND)
@@ -69,9 +71,9 @@ def test_rejects_invalid_export(cases):
     @T.prim_func
     def legacy(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
         with T.Kernel(2):
-            TD.wait(TD.get(TD.remote(A, peer=1 - TD.rank()), B))
+            T.wait(T.get(T.remote(A, peer=1 - T.rank()), B))
 
-    with pytest.raises(ValueError, match="requires TD.Kernel"):
+    with pytest.raises(ValueError, match="requires T.Kernel"):
         export_source(legacy, backend=BACKEND)
     with pytest.raises(InternalError, match="exactly one block"):
         export_source(legacy, backend="aiv_ub_mem")
@@ -93,3 +95,18 @@ def test_real_cann91_mesh_aibin(cases, tmp_path, variant):
     data = path.read_bytes()
     assert data[:4] == b"\x7fELF"
     assert data[16:18] == b"\x02\x00"
+
+
+def test_compiled_python_mesh_bundle(cases, tmp_path):
+    home = bisheng.get_cann_home()
+    if not home or not bisheng.get_cann_version(home).startswith("9.1.0"):
+        pytest.skip("Requires the installed CANN 9.1.0 SDK")
+    path = tmp_path / "gemm28.aibin"
+    compiled = dist.compile_mesh(cases["make_ag_gemm_mesh"](blocks=28), output=path)
+    loaded = dist.load_mesh(path)
+    assert compiled.mesh_shape == loaded.mesh_shape == (4,)
+    assert compiled.blocks == loaded.blocks == 28
+    assert [p[0] for p in loaded._parameters] == ["A", "W", "Inbox", "Out"]
+    assert loaded.device_params == ("A", "Inbox", "Out", "W")
+    assert loaded._remote == {"A"}
+    assert loaded._binary == compiled._binary == path.read_bytes()

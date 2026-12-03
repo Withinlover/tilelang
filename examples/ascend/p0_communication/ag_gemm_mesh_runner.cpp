@@ -5,7 +5,7 @@
 #include <hccl/hccl_rank_graph.h>
 #include <hccl/hccl_res.h>
 
-#include "tl_templates/ascend/distributed_mesh_record.h"
+#include "tl_templates/ascend/distributed_mesh_host.h"
 
 #include <algorithm>
 #include <array>
@@ -65,58 +65,6 @@ struct Kernel {
     CHECK(aclrtSynchronizeStreamWithTimeout(stream, 10000));
   }
 };
-
-Launch source_windows(HcclComm comm, int rank) {
-  Launch launch{};
-  launch.rank = rank;
-  launch.world = R;
-  auto &window = launch.windows[0];
-  void *local{};
-  CHECK(HcclGetHcclBuffer(comm, &local, &window.bytes));
-  require(local && window.bytes >= InputBytes, "invalid local HCCL buffer");
-  window.local = reinterpret_cast<uint64_t>(local);
-
-  uint32_t *layers{}, layer_count{};
-  CHECK(HcclRankGraphGetLayers(comm, &layers, &layer_count));
-  require(layers && layer_count, "empty HCCL rank graph");
-  const std::vector<uint32_t> graph(layers, layers + layer_count);
-  std::array<HcclChannelDesc, R - 1> desc{};
-  std::array<ChannelHandle, R - 1> channels{};
-  CHECK(HcclChannelDescInit(desc.data(), desc.size()));
-  for (int i = 0; i < R - 1; ++i) {
-    const int peer = (rank + i + 1) % R;
-    auto &d = desc[i];
-    d.remoteRank = peer;
-    d.channelProtocol = COMM_PROTOCOL_UB_MEM;
-    bool found = false;
-    for (uint32_t layer : graph) {
-      CommLink *links{};
-      uint32_t count{};
-      CHECK(HcclRankGraphGetLinks(comm, layer, rank, peer, &links, &count));
-      require(links || !count, "invalid HCCL rank graph links");
-      for (uint32_t j = 0; j < count; ++j) {
-        if (links[j].linkAttr.linkProtocol != COMM_PROTOCOL_UB_MEM) continue;
-        d.localEndpoint = links[j].srcEndpointDesc;
-        d.remoteEndpoint = links[j].dstEndpointDesc;
-        found = true;
-        break;
-      }
-      if (found) break;
-    }
-    if (!found) throw std::runtime_error("no UB_MEM link to peer " + std::to_string(peer));
-  }
-  CHECK(HcclChannelAcquire(comm, COMM_ENGINE_AIV, desc.data(), desc.size(), channels.data()));
-  for (int i = 0; i < R - 1; ++i) {
-    void *ptr{};
-    uint64_t bytes{};
-    CHECK(HcclChannelGetHcclBuffer(comm, channels[i], &ptr, &bytes));
-    const int peer = static_cast<int>(desc[i].remoteRank);
-    require(ptr && bytes >= InputBytes, "invalid peer HCCL buffer");
-    window.peer[peer] = reinterpret_cast<uint64_t>(ptr);
-    window.bytes = std::min(window.bytes, bytes);
-  }
-  return launch;
-}
 
 template <typename T, typename Fill>
 auto local_peer_windows(Launch &launch, size_t count, Fill fill) {
@@ -312,7 +260,7 @@ int main(int argc, char **argv) {
           std::printf("rank=%d HCCL AllReduce PASS\n", rank);
           barrier.arrive_and_wait();
         } else {
-          auto launch = source_windows(comms[rank], rank);
+          auto launch = tl::dist_p0_mesh::source_windows(comms[rank], rank, R, InputBytes);
           std::printf("rank=%d UB_MEM windows ready for all peers\n", rank);
           copy_probe(stream, dir, launch, barrier);
           if (run_gemm) ag_gemm(stream, dir, launch, barrier, blocks);

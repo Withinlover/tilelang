@@ -1,4 +1,4 @@
-"""Ascend P0 communication DSL (frontend only; not a runnable kernel backend).
+"""AIN-style peer operations, Hcomm transfer controls and Jetty scheduling.
 
 All lengths and indices are in elements. HCCL handles, physical addresses,
 memory ordering implementation and request lowering do not belong in this IR.
@@ -19,8 +19,6 @@ from .kernel import Kernel as LocalKernel, MixedKernel
 
 from tilelang.utils.language import to_buffer_region, to_tile_region
 
-__all__ = ["Kernel", "rank", "world_size", "remote", "put", "get", "wait", "put_signal", "signal", "wait_until"]
-
 _DATA_DTYPES = {"int32", "float32"}
 
 
@@ -32,8 +30,16 @@ class _Remote:
 
 
 @dataclass(frozen=True)
+class _Channel:
+    peer: tirx.PrimExpr
+
+
+@dataclass(frozen=True)
 class _Work:
     token: tirx.Var
+    kind: str
+    peer: tirx.PrimExpr | None
+    destination: _Remote | None = None
 
 
 def _unwrap(value):
@@ -56,7 +62,7 @@ def world_size():
 
 @kernel_launch_factory
 @contextmanager
-def Kernel(*, mesh, blocks: int, mixed: bool = False):
+def _mesh_kernel(*, mesh, blocks: int, mixed: bool = False, prelude: str | None = None):
     """Bind logical mesh coordinates followed by the local block ID.
 
     Mesh is a static shape (1 or 2 dimensions). The host establishes
@@ -73,7 +79,7 @@ def Kernel(*, mesh, blocks: int, mixed: bool = False):
     if type(mixed) is not bool:
         raise TypeError("mixed must be a bool")
     _T.func_attr({"tl.distributed.mesh_shape": list(mesh)})
-    frame = MixedKernel(blocks, sids=1) if mixed else LocalKernel(blocks)
+    frame = MixedKernel(blocks, sids=1, prelude=prelude) if mixed else LocalKernel(blocks, prelude=prelude)
     with frame as binding:
         bx = binding[0] if mixed else binding
         r = rank()
@@ -143,7 +149,7 @@ def _remote(value, *, signal):
     value = _unwrap(value)
     if not isinstance(value, _Remote) or value.is_signal != signal:
         kind = "signal slot" if signal else "data region"
-        raise TypeError(f"Expected TD.remote(...) describing a {kind}")
+        raise TypeError(f"Expected T.remote(...) describing a {kind}")
     return value
 
 
@@ -164,56 +170,75 @@ def _match(a, b):
         raise ValueError("Transfer source and destination must have matching tile shapes")
 
 
-def _submit(name, *args):
-    # Emit once at submission, not on TD.wait or each reuse of a Work.
-    return _T.meta_var(_Work(_T.bind(_call(name, "handle", *args))))
+def _submit(name, *args, peer=None, destination=None):
+    # Emit once at submission, not on T.wait or each reuse of a Work.
+    return _T.meta_var(_Work(_T.bind(_call(name, "handle", *args)), name, peer, destination))
+
+
+def _write(name, src, remote_dst):
+    src = _region(src, signal=False)
+    ref = _remote(remote_dst, signal=False)
+    _match(src, ref.region)
+    return _submit(name, to_tile_region(src, "r"), _operand(ref, "w"), peer=ref.peer, destination=ref)
 
 
 def put(src, remote_dst):
     """Submit a write; wait on the returned Work before reusing src."""
-    src = _region(src, signal=False)
-    ref = _remote(remote_dst, signal=False)
-    _match(src, ref.region)
-    return _submit("put", to_tile_region(src, "r"), _operand(ref, "w"))
+    return _write("put", src, remote_dst)
+
+
+_JETTY_STAGED = {"jetty_write", "jetty_read", "jetty_signal"}
+
+
+def _read(name, remote_src, dst):
+    ref = _remote(remote_src, signal=False)
+    dst = _region(dst, signal=False)
+    _match(ref.region, dst)
+    return _submit(name, _operand(ref, "r"), to_tile_region(dst, "w"), peer=ref.peer)
 
 
 def get(remote_src, dst):
     """Submit a read; wait on the returned Work before consuming dst."""
-    ref = _remote(remote_src, signal=False)
-    dst = _region(dst, signal=False)
-    _match(ref.region, dst)
-    return _submit("get", _operand(ref, "r"), to_tile_region(dst, "w"))
+    return _read("get", remote_src, dst)
 
 
-def wait(work):
-    """Wait for the local completion point (not remote consumption)."""
-    work = _unwrap(work)
-    if not isinstance(work, _Work):
-        raise TypeError("TD.wait expects a Work returned by a TD submission")
-    _T.evaluate(_call("wait", "void", work.token))
+def _write_dependencies(ref, after, *, operation="T.signal(after=...)"):
+    after = _unwrap(after)
+    works = tuple(_unwrap(w) for w in after) if isinstance(after, tuple) else (_unwrap(after),)
+    analyzer = arith.Analyzer()
+    for work in works:
+        if not isinstance(work, _Work) or work.kind not in {"put", "hcomm_write", "jetty_write"}:
+            raise TypeError(f"{operation} expects T.put, T.write or T.enqueue_write requests")
+        if not analyzer.can_prove(work.peer == ref.peer):
+            raise ValueError(f"{operation}: write dependencies must target the same rank")
+    if len({w.token for w in works}) != len(works):
+        raise ValueError(f"Duplicate {operation} dependency")
+    return works
 
 
-def _counter(value, *, increment):
-    return _integer(value, "uint64", "signal increment" if increment else "signal threshold", int(increment), 2**64 - 1)
+def signal(remote_signal, epoch, *, after=()):
+    """Publish a generation without moving payload.
 
-
-def put_signal(src, remote_dst, *, signal, value=1):
-    """Submit a write followed by a single release publication, even if empty."""
-    src = _region(src, signal=False)
-    ref, flag = _remote(remote_dst, signal=False), _remote(signal, signal=True)
-    _match(src, ref.region)
-    if not arith.Analyzer().can_prove(ref.peer == flag.peer):
-        raise ValueError("Payload and signal must identify the same peer")
-    return _submit("put_signal", to_tile_region(src, "r"), _operand(ref, "w"), _operand(flag, "rw"), _counter(value, increment=True))
-
-
-def signal(remote_signal, *, value=1):
-    """Submit an ordered increment to a remote uint64 slot."""
+    ``after`` is one write Work or a static tuple of write Work to the same
+    peer. Explicit Jetty writes must have been committed first.
+    All writes must be remotely ordered before this notification. Slot reuse
+    requires a separate consumer acknowledgement and is not implied here.
+    """
     ref = _remote(remote_signal, signal=True)
-    return _submit("signal", _operand(ref, "rw"), _counter(value, increment=True))
+    works = _write_dependencies(ref, after)
+    epoch = _integer(epoch, "uint64", "signal epoch", 1, 2**64 - 1)
+    return _submit("signal_epoch", _operand(ref, "w"), epoch, *(w.token for w in works), peer=ref.peer)
 
 
-def wait_until(signal, *, value):
-    """Wait for a local uint64 counter >= value with logical acquire semantics."""
-    slot = _region(signal, signal=True)
-    _T.evaluate(_call("wait_until", "void", to_tile_region(slot, "r"), _counter(value, increment=False)))
+def wait_signal(local_signal, epoch, *, acquire=()):
+    """Wait for an exact generation, then acquire the listed local GM regions.
+
+    An empty tuple waits for the control signal only. The caller must not let
+    the producer skip this generation or overwrite data before consumption.
+    """
+    slot = _region(local_signal, signal=True)
+    acquire = _unwrap(acquire)
+    payloads = acquire if isinstance(acquire, tuple) else (acquire,)
+    regions = [to_tile_region(_region(_unwrap(value), signal=False), "r") for value in payloads]
+    epoch = _integer(epoch, "uint64", "signal epoch", 1, 2**64 - 1)
+    _T.evaluate(_call("wait_signal", "void", to_tile_region(slot, "r"), epoch, *regions))

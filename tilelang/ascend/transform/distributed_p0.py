@@ -40,7 +40,7 @@ def _lower_region(arg, *, remotely_mutable=False):
 
 @tirx.transform.prim_func_pass(opt_level=0, name="tl.PrepareDistributedP0")
 def prepare_distributed_p0(func, _mod, _ctx):
-    """Mark TD functions and preserve buffer identity, offsets and zero extent."""
+    """Mark distributed functions and preserve buffer identity, offsets and zero extent."""
     detected = False
     dual_copy = False
 
@@ -54,7 +54,17 @@ def prepare_distributed_p0(func, _mod, _ctx):
         detected = True
         # Rank/world/Work are scalars or opaque tokens. Only operands encoded
         # as tl.region are replaced. Remote wrappers and all effects survive.
-        args = [_lower_region(arg, remotely_mutable=name == _PREFIX + "wait_until") for arg in node.args]
+        mutates_remotely = name.removeprefix(_PREFIX) in {
+            "wait_until",
+            "wait_signal",
+            "hcomm_poll",
+            "hcomm_read_signal",
+            "jetty_read_signal",
+            "hcomm_acquire",
+            "jetty_poll",
+            "jetty_acquire",
+        }
+        args = [_lower_region(arg, remotely_mutable=mutates_remotely) for arg in node.args]
         if all(a.same_as(b) for a, b in zip(args, node.args)):
             return None
         return tirx.Call(node.dtype, node.op, args, node.annotations, node.span)
@@ -63,7 +73,7 @@ def prepare_distributed_p0(func, _mod, _ctx):
     if not detected:
         return func
     if dual_copy:
-        raise ValueError("Ascend distributed P0 does not support combining TD with T.dual_copy in the same kernel")
+        raise ValueError("Ascend distributed P0 does not support combining distributed communication with T.dual_copy in the same kernel")
     return func.with_body(body).with_attr(PRESERVE_ORDER, True)
 
 

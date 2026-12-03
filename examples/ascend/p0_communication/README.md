@@ -19,21 +19,11 @@ python -m pytest -q testing/python/language/test_ascend_distributed_p0.py \
 `tvm.ir.save_json`。附录用例保留以下语句顺序：
 
 ```text
-等待上一代 ACK（复用时）
-put_signal(payload, peer_inbox, peer_ready) -> Work
-本地 T.copy / T.gemm
-wait(Work)
-wait_until(local_ready, generation)
-远端片段对应的本地 T.copy / T.gemm
-signal(peer_ack) -> Work
-wait(Work)
+T.get(remote A) -> Work
+local T.copy / T.gemm
+T.wait(Work)
+T.copy from local Inbox / T.gemm
 ```
-
-九个 `tl.distributed.*` 原语保留原 Buffer、元素偏移/长度、访问方向和
-逻辑 peer。远端引用仅构造描述；取地址和传输不会在 Python 执行。
-提交生成一次不透明的 Work binding；等待消费该 binding，不重提通信。
-零载荷的 put_signal 仍有独立的发布语义。Host 实际注册角色、动态边界和
-peer 范围、设备完成和 release/acquire 的实现留给后续适配，不在前端伪造。
 
 ## Host 侧
 
@@ -70,8 +60,8 @@ peer 范围、设备完成和 release/acquire 的实现留给后续适配，不�
 用 `lower_to_host_device_ir` 和设备 CodeGen 前的 TIR 准备 Pass 检查产物，
 不调用设备代码生成。原本默认流水线虽然能跑完，但局部自动调度会把
 接收区的读取移到等待 Ready 之前，也会把本地 GEMM 移到发送提交之前。
-对出现 TD 的 PrimFunc 只使用已有的保序/手动调度路径，跳过假设所有
-依赖都在本地可建模的 AutoSchedule 段。同一 IRModule 中不含 TD 的
+对出现 `tl.distributed.*` 的 PrimFunc 只使用已有的保序/手动调度路径，跳过假设所有
+依赖都在本地可建模的 AutoSchedule 段。同一 IRModule 中不含 `tl.distributed.*` 的
 PrimFunc 仍走原路径。P0 暂不支持跟 `T.dual_copy` 混用或 PTO 目标。
 
 `tl.distributed.region(base, offset, count, access)` 是进入 CodeGen 前的
@@ -98,7 +88,7 @@ python -m pytest -q testing/ascend/transform \
 
 `tilelang.ascend.distributed.codegen.export_source` 沿用第 2 步的 TIR，
 通过专用 AscendC CodeGen 导出源码与设备参数表，不改写普通 TileLang JIT
-或默认 ABI。普通 JIT 遇到 TD 会诊断，避免漏传通信上下文。模板
+或默认 ABI。普通 JIT 遇到 `tl.distributed.*` 会诊断，避免漏传通信上下文。模板
 `src/tl_templates/ascend/distributed_p0.h` 直接调用安装版 AIN：
 
 | TIR | AscendC / AIN |
@@ -120,32 +110,15 @@ AIV 提交者，同一时刻最多一个未完成 Work，只访问非本 rank �
 
 同形状的 FP32 AllGather + GEMM 对照：
 
-- **Push / Ready–ACK 诊断核** `ag_gemm_p0_kernel`：AIV 负责提交和信号，
-  AIC 使用原来的 copy/GEMM 模板。AIC 本地消费完成后才通知 AIV 发 ACK。
-  CANN 9.2 文档仅承诺 `WaitSignal(RELAX)` 的计数，不承诺远端 payload
-  对随后 AIC 的 DMA 可见。核间 flag 和 AIC pipe barrier 不能填补此设备
-  内存序合同。这个二进制仅用于编译诊断，不作为正确性或性能结论。
-- **Push / Inbox 绕过 L2 诊断核** `ag_gemm_push_bypass_l2_p0_kernel`：
-  发送路径、Ready/ACK、AIV→AIC 核间交接、数学及启动 ABI 均与默认 Push 相同。
-  唯一的设备代码变化（除符号名）是 AIC 在等待 flag 3 后执行的
-  `Inbox → L1` DMA 使用 `NOTALLOC_KEEP`（4）；W 和本地 A 的加载仍用原策略。
-  该策略在 950 上绕过 L2，既不刷新已有缓存行，也不建立远端发布与 AIC 读取
-  之间的 acquire。严格导出仍拒绝该核。
 - **Pull / 不依赖 RELAX 的验证候选** `ag_gemm_pull_p0_kernel`：AIV 从
   对端只读窗口 Get，提交后放行 AIC 的本地 GEMM，等本地 Get 完成后才
   放行 AIC 读取本地 Inbox。收到 AIC 完成通知才允许复用槽。这里不用
   跨 rank Ready/ACK，前提是每个 rank 的 A 在此 launch 开始前对对端
   可读，且在所有 rank 完成前保持不变。跨核交接仍需第 4 步在真机验收。
-- `region_p0_kernel` 是纯编译探针，覆盖 int32 非零偏移、7 元素短尾、
-  空载荷及 `uint64` 大于 32 位的阈值；不是一个可直接执行的多卡用例。
+- `region_p0_kernel` checks int32 offsets, seven-element tails and empty Put/Get.
 
-后续真机比较时，用相同的卡、窗口、输入和每代不同的 payload 跑两份 Push，
-分别核对每个槽的首次使用与复用，另以 Pull 做对照。如果只有默认 Push
-出现旧数据，说明问题对 Inbox 读的 L2 策略敏感；两条 Push 都失败则要继续
-排查发布顺序、数据落点及核间交接。即使两条均通过，也不能替代平台对
-`UB_CTP → AIC MTE2` 路径的内存序保证。参见
-[950 AIC GM→L1 指令](https://asc.gitcode.com/api/SIMD-API/c_api/cube_datamove/cube_compute_load/asc_copy_gm2l1_nd2nz_arch_3510.html)
-及 [L2 策略定义](https://asc.gitcode.com/api/SIMD-API/c_api/defs/enum/asc_load_l2_cache_mode.html)。
+The old AIN Push/RELAX diagnostics are no longer active DSL examples.
+Use [the Jetty protocol](jetty_protocol.md) for generation signals and payload acquire.
 
 ### 编译复现与启动 ABI
 
@@ -383,7 +356,7 @@ stock HCCL/ACLNN runs.
 
 ## Experimental mesh launch: 4 ranks × 32 local blocks (CANN 9.1)
 
-`TD.Kernel(mesh=(4,), blocks=32, mixed=True)` binds `(rank, bx)`; a two-axis
+`T.Kernel(mesh=(4,), blocks=32, mixed=True)` binds `(rank, bx)`; a two-axis
 shape such as `mesh=(2, 2)` binds `(group, local_rank, bx)`. The caller must
 order the communicator in row-major mesh order. The coordinates describe
 placement, not physical link topology, and `bx` is a local logical block ID.
@@ -436,3 +409,73 @@ healthy device using `"$out/ag_gemm_mesh_runner" "$out" DEV0 local`. This uses
 four synthetic rank roles in sequence, with separate device-local GM windows
 in place of peer memory. It tests actual block execution and precision,
 not HCCL, inter-device DMA, or communication/computation overlap.
+
+## Python Host runtime spike (standalone CANN 9.1 UB_MEM)
+
+The same copy and 4×28 GEMM device kernels can run from Python without an
+operator-specific C++ executable. The only native component is a shared ABI
+shim for typed HCCL channel discovery and the device launch record; it uses
+the same channel setup as the original C++ reference runner.
+
+Build from the checkout with an existing TileLang dev installation:
+
+```bash
+source /usr/local/Ascend/cann-9.1.0/set_env.sh
+out=build/p0-mesh-python
+mkdir -p "$out"
+g++ -std=c++17 -shared -fPIC -O2 -Wall -Wextra -Werror \
+  -Isrc -I"$ASCEND_HOME_PATH/include" tilelang/ascend/distributed/_mesh_native.cpp \
+  -L"$ASCEND_HOME_PATH/lib64" -lhccl -lhcomm -lascendcl -lc_sec -Wl,-z,defs \
+  -o "$out/libtilelang_mesh_host.so"
+PYTHONPATH=. python examples/ascend/p0_communication/ag_gemm_mesh_python.py --build --output "$out"
+export HCCL_BUFFSIZE=8 HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=30
+for case in copy gemm28; do
+  PYTHONPATH=. timeout -k 5s 145s python examples/ascend/p0_communication/ag_gemm_mesh_python.py \
+    --output "$out" --library "$out/libtilelang_mesh_host.so" \
+    --devices DEV0 DEV1 DEV2 DEV3 --case "$case" || break
+done
+```
+
+Use four healthy, low-load, process-visible devices on one host. The copy
+case uses a logical (2, 2) mesh and checks a nonzero offset inside the peer
+windows; the GEMM case uses (4,) with 28 mixed groups and checks every output.
+Python callers can use:
+
+```python
+from tilelang.ascend import distributed as dist
+
+kernel = dist.load_mesh("gemm28.aibin")  # or dist.compile_mesh(prim_func)
+mesh = dist.init_mesh([0, 1, 2, 3], kernel.mesh_shape, library="libtilelang_mesh_host.so")
+try:
+    a = dist.alloc_window((2048, 128), "float32", mesh=mesh)
+    w = dist.alloc_local((128, 128), "float32", mesh=mesh)
+    inbox = dist.alloc_local((6144, 128), "float32", mesh=mesh)
+    out = dist.alloc_local((8192, 128), "float32", mesh=mesh)
+    for rank in range(4):
+        a.copy_from(rank, inputs[rank])
+        w.copy_from(rank, weights[rank])
+    dist.wait(dist.launch(kernel, a, w, inbox, out, mesh=mesh))
+    result = out.numpy(0)
+finally:
+    dist.finalize(mesh=mesh)
+```
+
+- Build emits a trusted AOT bundle (.aibin and its .aibin.json manifest).
+  Pass arguments in original DSL order; the launcher handles permutation
+  and selects remotely read parameters from compiler metadata.
+- Window allocations reserve the same aligned offset on all ranks in the
+  HCCL arena; rank-local buffers use ACL allocations. Copy helpers use
+  contiguous CPU NumPy arrays and complete synchronously. This spike owns
+  ACL for the process and cannot be mixed with an initialized framework or
+  a legacy dist world; framework-tensor interop and torchrun are not implemented.
+- The launcher prepares all records before submission, submits every rank,
+  then returns a work token. A single request can be outstanding. Buffer
+  access, release or reuse is rejected until the entire mesh completes.
+  dist.host.barrier(mesh=mesh) is a synchronous rendezvous of the runtime's
+  private streams, not a call to HcclBarrier. No HCCL collective is used in
+  either kernel case. This is a correctness spike, not a performance baseline.
+
+950PR smoke result on CANN 9.1.0, devices 0–3: the Python copy and GEMM
+processes both exited successfully. All four ranks matched the peer copy
+reference and the GEMM output matched all 1,048,576 FP32 elements on each
+rank. Both device binaries had the same SHA256 as the C++ runner experiment.

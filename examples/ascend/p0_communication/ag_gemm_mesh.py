@@ -7,7 +7,6 @@ from pathlib import Path
 
 from tilelang.ascend import language as T
 from tilelang.ascend.distributed.codegen import compile_device, export_source
-from tilelang.ascend.language import distributed as TD
 
 RANKS = 4
 BLOCKS = 32
@@ -25,7 +24,7 @@ def make_ag_gemm_mesh(*, blocks=BLOCKS):
         Inbox: T.Tensor(((RANKS - 1) * M, K), "float32"),
         Out: T.Tensor((RANKS * M, N), "float32"),
     ):
-        with TD.Kernel(mesh=(RANKS,), blocks=blocks, mixed=True) as (rank, bx):
+        with T.Kernel(mesh=(RANKS,), blocks=blocks, mixed=True) as (rank, bx):
             with T.Cube():
                 a_l1 = T.alloc_l1((ROWS, K), "float32")
                 w_l1 = T.alloc_l1((N, K), "float32")
@@ -64,8 +63,8 @@ def make_ag_gemm_mesh(*, blocks=BLOCKS):
                         for i in T.serial(RANKS - 1):
                             peer = (rank + i + 1) % RANKS
                             slot = i * M + row
-                            req = TD.get(TD.remote(A[row : row + ROWS, :], peer=peer), Inbox[slot : slot + ROWS, :])
-                            TD.wait(req)
+                            req = T.get(T.remote(A[row : row + ROWS, :], peer=peer), Inbox[slot : slot + ROWS, :])
+                            T.wait(req)
                             T.ascend_cross_core_set_flag(4, "PIPE_MTE3", wave * (RANKS - 1) + i + 2)
 
     return ag_gemm_mesh if blocks == BLOCKS else ag_gemm_mesh.with_attr("global_symbol", f"ag_gemm_mesh_{blocks}")
@@ -74,9 +73,9 @@ def make_ag_gemm_mesh(*, blocks=BLOCKS):
 @T.prim_func
 def mesh_copy(A: T.Tensor((BLOCKS, 8), "int32"), Out: T.Tensor((BLOCKS, 8), "int32")):
     # Synthetic 2×2 logical mesh on the four cards, not a physical link claim.
-    with TD.Kernel(mesh=(2, 2), blocks=BLOCKS) as (group, dev, bx):
+    with T.Kernel(mesh=(2, 2), blocks=BLOCKS) as (group, dev, bx):
         peer = (dev * 2 + group + 2) % RANKS
-        TD.wait(TD.get(TD.remote(A[bx : bx + 1, :], peer=peer), Out[bx : bx + 1, :]))
+        T.wait(T.get(T.remote(A[bx : bx + 1, :], peer=peer), Out[bx : bx + 1, :]))
 
 
 def main():

@@ -1,0 +1,48 @@
+// Narrow C ABI for the experimental Python mesh runtime (CANN 9.1).
+#include "tl_templates/ascend/distributed_mesh_host.h"
+
+#include <cstdio>
+#include <exception>
+
+using tl::dist_p0_mesh::Launch;
+using tl::dist_p0_mesh::Window;
+
+extern "C" int tl_mesh_windows(HcclComm comm, int rank, int world,
+                               uint64_t *local, uint64_t *capacity, uint64_t *peers,
+                               char *error, size_t error_size) {
+  try {
+    tl::dist_p0_mesh::mesh_require(rank >= 0 && rank < world && world >= 2 &&
+                                    world <= static_cast<int>(tl::dist_p0_mesh::kMaxRanks),
+                                    "invalid mesh rank/world");
+    auto launch = tl::dist_p0_mesh::source_windows(comm, rank, world, 32);
+    const auto &window = launch.windows[0];
+    *local = window.local;
+    *capacity = window.bytes;
+    std::copy_n(window.peer, world, peers);
+    return 0;
+  } catch (const std::exception &exc) {
+    std::snprintf(error, error_size, "%s", exc.what());
+    return 1;
+  } catch (...) {
+    std::snprintf(error, error_size, "unknown UB_MEM initialization failure");
+    return 1;
+  }
+}
+
+extern "C" size_t tl_mesh_record_size() { return sizeof(Launch); }
+
+extern "C" int tl_mesh_write_record(void *record_dev, int rank, int world, size_t count,
+                                     const uint64_t *locals, const uint64_t *sizes,
+                                     const uint64_t *peers) {
+  if (count > tl::dist_p0_mesh::kMaxParams || rank < 0 || rank >= world ||
+      world < 2 || world > static_cast<int>(tl::dist_p0_mesh::kMaxRanks)) return 1;
+  Launch record{};
+  record.rank = rank;
+  record.world = world;
+  for (size_t i = 0; i < count; ++i) {
+    record.windows[i].local = locals[i];
+    record.windows[i].bytes = sizes[i];
+    std::copy_n(peers + i * world, world, record.windows[i].peer);
+  }
+  return aclrtMemcpy(record_dev, sizeof(record), &record, sizeof(record), ACL_MEMCPY_HOST_TO_DEVICE);
+}

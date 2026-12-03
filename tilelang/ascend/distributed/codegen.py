@@ -7,7 +7,9 @@ from pathlib import Path
 import tvm
 from tvm import tirx
 
+from tilelang.ascend.transform.distributed_mc2 import verify_mc2_protocol
 from tilelang.ascend.transform.distributed_p0 import has_distributed_calls
+from tilelang.ascend.transform.distributed_jetty import lower_distributed_hcomm_to_jetty, lower_distributed_to_hcomm
 from tilelang.backend.module import create_backend_context
 from tilelang.contrib import bisheng
 from tilelang.engine.lower import _prepare_device_codegen_mod, lower_to_host_device_ir
@@ -25,6 +27,9 @@ class P0Source:
     backend: str = "ain"
     blocks: int = 1
     mesh_shape: tuple[int, ...] = ()
+    remote_params: tuple[int, ...] = ()
+    mixed: bool = False
+    jetty_requires_validation: bool = False
 
 
 def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, backend: str = "ain") -> P0Source:
@@ -37,16 +42,20 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
         raise ValueError("Expected one distributed P0 PrimFunc")
     ub_mem = backend in {"aiv_ub_mem", "aiv_ub_mem_mesh"}
     mesh = backend == "aiv_ub_mem_mesh"
-    if not ub_mem and backend != "ain":
+    jetty = backend == "jetty"
+    mc2 = {"mc2_aicpu_ts": "aicpu_ts", "mc2_ccu": "ccu"}.get(backend)
+    if not ub_mem and not jetty and not mc2 and backend != "ain":
         raise ValueError(f"Unknown P0 backend: {backend}")
+    if (jetty or mc2) and allow_relaxed_polling:
+        raise ValueError("Jetty and MC2 cannot silently fall back to RELAX polling")
     if ub_mem and allow_relaxed_polling:
         raise ValueError("CANN 9.1 AIV UB_MEM P0 is Pull-only")
     shape = tuple(int(v) for v in (func.attrs.get("tl.distributed.mesh_shape", ()) if func.attrs else ()))
     if mesh:
         if not shape or len(shape) > 2 or any(v < 1 for v in shape) or not 2 <= prod(shape) <= 16:
-            raise ValueError("Mesh export requires TD.Kernel with 2 to 16 ranks")
+            raise ValueError("Mesh export requires T.Kernel with 2 to 16 ranks")
     elif shape:
-        raise ValueError("TD.Kernel requires backend='aiv_ub_mem_mesh'")
+        raise ValueError("T.Kernel requires backend='aiv_ub_mem_mesh'")
     context = create_backend_context("ascend", None, "auto")
     with context.target:
         _, device, _, _, _ = lower_to_host_device_ir(func, context)
@@ -55,16 +64,34 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
             raise ValueError("Distributed P0 AOT requires one split device kernel")
         (kernel,) = device.functions.values()
         window_params = set()
+        remote_params = set()
         unsupported = set()
+        jetty_requires_validation = False
 
         def visit(node):
             if not isinstance(node, tirx.Call) or not isinstance(node.op, tvm.ir.Op):
                 return
             name = node.op.name
-            if name.startswith("tl.distributed.") and name.split(".")[-1] not in {
-                "rank", "world_size", "region", "remote", "get", "wait"
-            }:
+            if name.startswith("tl.distributed.") and name.split(".")[-1] not in {"rank", "world_size", "region", "remote", "get", "wait"}:
                 unsupported.add(name)
+            if name.startswith("tl.distributed.mc2_") and not mc2:
+                raise ValueError("MC2 operations require an explicit MC2 backend")
+            if mc2 and name.startswith("tl.distributed.") and not (
+                name.startswith("tl.distributed.mc2_") or name == "tl.distributed.region"
+            ):
+                raise ValueError("MC2 pilot cannot mix AIV communication and MC2 tasks")
+            if not jetty and name.startswith("tl.distributed.jetty_"):
+                raise ValueError("Explicit Jetty schedules require backend='jetty'")
+            if not jetty and name.startswith("tl.distributed.hcomm_"):
+                raise ValueError("Hcomm channel operations require backend='jetty' in this pilot")
+            if (mesh or jetty) and name == "tl.distributed.remote":
+                region = node.args[0]
+                for i, param in enumerate(kernel.params):
+                    if region.args[0].same_as(param):
+                        remote_params.add(i)
+                        break
+                else:
+                    raise ValueError("Mesh remote regions must use a kernel parameter")
             if name == "tl.distributed.region":
                 for i, param in enumerate(kernel.params):
                     if node.args[0].same_as(param):
@@ -72,6 +99,10 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
                         break
 
         tirx.stmt_functor.post_order_visit(kernel.body, visit)
+        if mc2:
+            verify_mc2_protocol(kernel.body)
+            [(gvar, _)] = device.functions.items()
+            device = tvm.IRModule({gvar: kernel.with_attr("tl.distributed.mc2", mc2)})
         if ub_mem and unsupported:
             raise ValueError(f"CANN 9.1 AIV UB_MEM P0 is Pull-only; unsupported: {sorted(unsupported)}")
         blocks = 1
@@ -81,6 +112,22 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
             blocks = int(kernel.attrs["thread_extent"]["blockIdx.x"])
         else:
             build = tvm.get_global_func("target.source.tilelang_ascend_distributed_p0")
+            if jetty:
+                device = lower_distributed_hcomm_to_jetty(lower_distributed_to_hcomm(device))
+                (lowered_kernel,) = device.functions.values()
+
+                def check_target_feature(node):
+                    nonlocal jetty_requires_validation
+                    if isinstance(node, tirx.Call) and isinstance(node.op, tvm.ir.Op):
+                        jetty_requires_validation |= node.op.name in {
+                            "tl.distributed.jetty_read",
+                            "tl.distributed.jetty_release",
+                            "tl.distributed.jetty_acquire",
+                            "tl.distributed.jetty_commit_batch",
+                            "tl.distributed.jetty_wait_transport",
+                        }
+
+                tirx.stmt_functor.post_order_visit(lowered_kernel.body, check_target_feature)
             source = str(build(device, allow_relaxed_polling))
         if ub_mem:
             include = "<tl_templates/ascend/distributed_p0.h>"
@@ -98,10 +145,13 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
         backend,
         blocks,
         shape,
+        tuple(sorted(remote_params)),
+        mesh and "__mix__(1, 2)" in source,
+        jetty and jetty_requires_validation,
     )
 
 
-def compile_device(artifact: P0Source, *, path_target=None) -> bytearray:
+def compile_device(artifact: P0Source, *, path_target=None, jetty_include=None, experimental_jetty: bool = False) -> bytearray:
     """Build an actual dav-3510 AIBIN ELF against the selected backend SDK."""
     home = bisheng.get_cann_home()
     sdk = Path(home)
@@ -111,13 +161,27 @@ def compile_device(artifact: P0Source, *, path_target=None) -> bytearray:
     if artifact.backend in {"aiv_ub_mem", "aiv_ub_mem_mesh"}:
         if not home or not (version == "9.1.0" or version.startswith("9.1.0.")):
             raise RuntimeError("AIV UB_MEM P0 requires the CANN 9.1.0 SDK")
+    elif artifact.backend == "jetty":
+        if artifact.jetty_requires_validation and not experimental_jetty:
+            raise RuntimeError("Jetty Get, ordered release, payload acquire and explicit schedules are hardware-validation only")
+        jetty_include = Path(jetty_include) if jetty_include is not None else ain
+        if not (jetty_include / "jetty" / "hcomm_jetty.h").is_file():
+            raise RuntimeError("Jetty requires matching asc-comm Jetty device headers; none in this SDK")
+    elif artifact.backend in {"mc2_aicpu_ts", "mc2_ccu"}:
+        if not (headers / "adv_api" / "hccl" / "hccl.h").is_file():
+            raise RuntimeError("MC2 requires the selected CANN SDK Hccl device API")
     elif artifact.backend == "ain":
         if not home or not (version == "9.2.0" or version.startswith("9.2.0.")) or not (ain / "ain" / "ain.h").is_file():
             raise RuntimeError("Distributed P0 requires installed CANN 9.2.0 and its matching AIN device headers")
     else:
         raise ValueError(f"Unknown P0 backend: {artifact.backend}")
     compiler = Path(bisheng.find_bisheng_path()).resolve()
-    if not compiler.is_relative_to(sdk.resolve()):
+    # Relocatable shared CANN installations may symlink bin/bisheng to
+    # a sibling tool directory. Match their explicit SDK entry point.
+    sdk_compiler = sdk / "bin" / "bisheng"
+    if not compiler.is_relative_to(sdk.resolve()) and not (
+        artifact.backend in {"jetty", "mc2_aicpu_ts", "mc2_ccu"} and sdk_compiler.is_file() and compiler == sdk_compiler.resolve()
+    ):
         raise RuntimeError(f"Bisheng {compiler} does not belong to the selected CANN SDK {sdk}")
     includes = [
         TILELANG_TEMPLATE_PATH,
@@ -133,9 +197,21 @@ def compile_device(artifact: P0Source, *, path_target=None) -> bytearray:
     ]
     if artifact.backend == "ain":
         includes.insert(includes.index(sdk / "include"), ain)
+    options = [f"-I{path}" for path in includes]
+    if artifact.backend == "jetty":
+        options.insert(0, f"-I{jetty_include}")
+    if artifact.backend in {"mc2_aicpu_ts", "mc2_ccu"}:
+        # The SDK reads the scalar tiling buffer through its internal types.
+        # 9.3.T1 otherwise folds the CCU AllGather path into a loop in -O2.
+        options.append("-fno-strict-aliasing")
+    if artifact.backend in {"jetty", "mc2_aicpu_ts", "mc2_ccu"} and version.startswith("9.3."):
+        # Bisheng 15 advertises concepts but rejects libstdc++ 13's
+        # constrained std::pair assignment in CCE device compilation.
+        # Disable the library feature test, not C++20 syntax.
+        options.append("-U__cpp_concepts")
     return bisheng.compile_ascend(
         artifact.source,
         npu_arch="dav-3510",
-        options=[f"-I{path}" for path in includes],
+        options=options,
         path_target=path_target,
     )

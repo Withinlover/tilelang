@@ -1,8 +1,8 @@
 """Host facade for the Ascend P0 spike; import as dist.
 
-The launcher owns device selection, root-info distribution, cross-stream event
-dependencies, and a non-owning NPU tensor importer. There is one world per
-process. No device communication is implemented by this module.
+The legacy API binds one rank per process. The standalone mesh API owns a
+single-host set of ranks and private streams. The two modes are exclusive.
+Device-side Get/Wait remain part of the compiled kernel, not this module.
 """
 
 from __future__ import annotations
@@ -13,8 +13,27 @@ from threading import RLock
 from collections.abc import Callable
 
 from ._hccl import ROOT_INFO_BYTES, Hccl
+from ._jetty import InitConfig, JettyKernel, JettyWindow, JettyWork, _JettyWorld
+from ._mesh import Mesh as MeshContext
+from ._mesh import MeshBuffer, MeshWork, compile_mesh, finalize_mesh, init_mesh as _init_mesh, load_mesh, require_no_standalone_mesh
 
-__all__ = ["configure_hccl", "init", "alloc_window", "alloc_signal", "close", "finalize", "host", "wait"]
+__all__ = [
+    "InitConfig",
+    "JettyKernel",
+    "configure_hccl",
+    "init",
+    "alloc_window",
+    "alloc_signal",
+    "close",
+    "finalize",
+    "host",
+    "wait",
+    "init_mesh",
+    "compile_mesh",
+    "load_mesh",
+    "alloc_local",
+    "launch",
+]
 
 _lock = RLock()
 _launch = None
@@ -28,7 +47,7 @@ class _Launch:
     size: int
     root_info: bytes | None
     communicator: int | None
-    tensor_from_address: Callable
+    tensor_from_address: Callable | None
     current_stream: Callable | None
 
 
@@ -53,7 +72,7 @@ class _World:
     pending: set[HostWork] = field(default_factory=set)
 
 
-def configure_hccl(*, rank, world_size, tensor_from_address, root_info=None, communicator=None, current_stream=None):
+def configure_hccl(*, rank, world_size, tensor_from_address=None, root_info=None, communicator=None, current_stream=None):
     """Provide launcher bindings before dist.init.
 
     Provide either HCCL root-info bytes or a borrowed communicator handle.
@@ -74,7 +93,7 @@ def configure_hccl(*, rank, world_size, tensor_from_address, root_info=None, com
             raise ValueError(f"Expected {ROOT_INFO_BYTES} HcclRootInfo bytes")
         if communicator is not None and (type(communicator) is not int or communicator <= 0):
             raise ValueError("Expected a non-null HcclComm address")
-        if not callable(tensor_from_address) or (current_stream is not None and not callable(current_stream)):
+        if (tensor_from_address is not None and not callable(tensor_from_address)) or (current_stream is not None and not callable(current_stream)):
             raise TypeError("Launcher stream provider and tensor importer must be callable")
         _launch = _Launch(rank, world_size, root_info, communicator, tensor_from_address, current_stream)
 
@@ -93,14 +112,30 @@ def _stream_on_device(stream, device):
     return _stream_handle(stream)
 
 
-def init(*, stream=None):
+def init_mesh(devices, mesh_shape, *, library):
+    """Initialize the opt-in standalone CANN 9.1 UB_MEM backend."""
+    with _lock:
+        if _world is not None:
+            raise RuntimeError("Finalize the active legacy world before initializing a standalone mesh")
+        return _init_mesh(devices, mesh_shape, library=library)
+
+
+def init(*, stream=None, config=None):
     """Bind a single logical world and an actual current-device stream."""
     global _world, _generation
     with _lock:
+        require_no_standalone_mesh()
         if _world is not None:
             raise RuntimeError("A distributed world is already active")
         if _launch is None:
             raise RuntimeError("The launcher must call dist.configure_hccl before dist.init")
+        if config is not None:
+            if not isinstance(config, InitConfig):
+                raise TypeError("Expected a dist.InitConfig")
+            _world = _JettyWorld(_launch, config, stream)
+            return _world
+        if _launch.tensor_from_address is None:
+            raise ValueError("Legacy initialization requires a tensor importer")
         native = Hccl()
         device = native.device()
         if stream is None:
@@ -132,8 +167,12 @@ def _active():
     return _world
 
 
-def _allocate(shape, dtype, *, signal):
+def _allocate(shape, dtype, *, signal, ctx=None):
     with _lock:
+        if ctx is not None and ctx is not _world:
+            raise ValueError("Expected the active dist.init context")
+        if isinstance(_world, _JettyWorld):
+            return _world.allocate(shape, "uint64" if signal else dtype)
         world = _active()
         shape = tuple(shape)
         if any(type(d) is not int or d < 0 or d >= 2**63 for d in shape):
@@ -163,21 +202,68 @@ def _allocate(shape, dtype, *, signal):
         return tensor
 
 
-def alloc_window(shape, dtype):
-    """Allocate a symmetric data window. Each rank calls in matching order."""
-    return _allocate(shape, dtype, signal=False)
+def alloc_window(shape, dtype, *, ctx=None, mesh=None):
+    """Allocate a peer-visible window. Legacy callers allocate in matching rank order."""
+    if ctx is not None and mesh is not None:
+        raise TypeError("Specify ctx or mesh, not both")
+    if isinstance(ctx, MeshContext):
+        mesh, ctx = ctx, None
+    if mesh is not None:
+        return mesh._buffer(shape, dtype, shared=True)
+    return _allocate(shape, dtype, signal=False, ctx=ctx)
 
 
-def alloc_signal(shape):
+def alloc_local(shape, dtype, *, mesh):
+    """Allocate rank-local buffers on all devices in a standalone mesh."""
+    return mesh._buffer(shape, dtype, shared=False)
+
+
+def launch(kernel, *args, ctx=None, stream=None, mesh=None):
+    """Enqueue an AOT kernel on the selected Host backend."""
+    if ctx is not None and mesh is not None:
+        raise TypeError("Specify ctx or mesh, not both")
+    if isinstance(ctx, MeshContext):
+        mesh, ctx = ctx, None
+    if mesh is not None:
+        if stream is not None:
+            raise ValueError("The mesh backend uses owned streams")
+        return mesh._launch(kernel, args)
+    with _lock:
+        if not isinstance(_world, _JettyWorld):
+            raise ValueError("Provide mesh= or initialize the opt-in CTP backend")
+        error = None
+        if ctx is not None and ctx is not _world:
+            error = "Expected the active dist.init context"
+        elif stream is not None:
+            error = "The EP2 CTP backend uses an owned ACL stream"
+        return _world.launch(kernel, args, launch_error=error)
+
+
+def alloc_signal(shape, *, ctx=None):
     """Allocate a symmetric uint64 window with zero-initialized counters."""
-    return _allocate(shape, "uint64", signal=True)
+    if isinstance(ctx, MeshContext):
+        raise NotImplementedError("signal is not supported by the UB_MEM Pull-only mesh backend")
+    return _allocate(shape, "uint64", signal=True, ctx=ctx)
 
 
 class _Host:
     @staticmethod
-    def barrier(*, stream=None):
-        """Enqueue an HCCL barrier, followed by a completion event on this stream."""
+    def barrier(*, stream=None, mesh=None):
+        """Enqueue a legacy HCCL barrier or drain all private streams of a standalone mesh."""
+        if mesh is not None:
+            if stream is not None:
+                raise ValueError("Standalone mesh uses its own streams")
+            with mesh._lock:
+                mesh._require()
+                work = mesh._work
+                if work is not None:
+                    mesh._wait(work)
+                else:
+                    mesh._sync()
+                return MeshWork(mesh, _done=True)
         with _lock:
+            if isinstance(_world, _JettyWorld):
+                raise NotImplementedError("Use the configured Host rendezvous for CTP control barriers")
             world = _active()
             stream = world.stream if stream is None else stream
             handle = _stream_on_device(stream, world.device)
@@ -206,8 +292,15 @@ def _complete(world, work):
 
 def wait(work):
     """Observe this generation's exact saved completion (or failure)."""
+    if isinstance(work, JettyWork):
+        with _lock:
+            if _world is not work._world:
+                raise ValueError("Jetty work belongs to another initialization")
+            return work._world.wait(work)
+    if isinstance(work, MeshWork):
+        return work._mesh._wait(work)
     if not isinstance(work, HostWork):
-        raise TypeError("Expected HostWork from dist.host.barrier")
+        raise TypeError("Expected a work token from dist.host.barrier or dist.launch")
     with _lock:
         world = _active()
         if work.generation != world.generation:
@@ -227,6 +320,11 @@ def close(resource):
     The caller must already have fenced other streams and remote consumers.
     A slice is not a closeable resource, and all of its aliases become invalid.
     """
+    if isinstance(resource, JettyWindow):
+        with _lock:
+            return resource._world.close_window(resource)
+    if isinstance(resource, MeshBuffer):
+        return resource._mesh._close_buffer(resource)
     with _lock:
         world = _active()
         entry = world.resources.get(id(resource))
@@ -237,10 +335,22 @@ def close(resource):
         del world.resources[id(resource)]
 
 
-def finalize():
+def finalize(*, ctx=None, mesh=None):
     """Drain local work, free owned windows, and destroy an owned communicator."""
     global _world
+    if ctx is not None and mesh is not None:
+        raise TypeError("Specify ctx or mesh, not both")
+    if isinstance(ctx, MeshContext):
+        mesh, ctx = ctx, None
+    if mesh is not None:
+        return finalize_mesh(mesh)
     with _lock:
+        if ctx is not None and ctx is not _world:
+            raise ValueError("Expected the active dist.init context")
+        if isinstance(_world, _JettyWorld):
+            _world.close()
+            _world = None
+            return
         world = _active()
         _drain(world)
         for key in reversed(tuple(world.resources)):
