@@ -1,4 +1,45 @@
-# Ascend 分布式 P0 穿刺
+# Ascend distributed examples
+
+## Two-card AllGather + GEMM (Python)
+
+Build TileLang once with the matching CANN SDK enabled, using its normal
+source build. The reusable native adapter is compiled by that build, not by
+any kernel example:
+
+```bash
+source "$CANN_ROOT/set_env.sh"
+cmake -S . -B build -DUSE_ASCEND=ON -DTILELANG_ASCEND_DISTRIBUTED_HOST=ON
+cmake --build build -j
+export PYTHONPATH="$PWD"
+```
+
+In an existing build directory reuse its generator and previous configure
+options. If CANN was discovered after the initial configure, also pass
+`-DTILELANG_ASCEND_DISTRIBUTED_SDK="$ASCEND_HOME_PATH"`. A source install can
+pass the same CMake options to the build backend. The adapter lands in
+`build/lib` or the package's `tilelang/lib`. No manual adapter path is needed.
+
+With two healthy and low-occupancy logical NPU IDs (0 and 1 are examples):
+
+```bash
+python examples/ascend/p0_communication/ag_gemm_2card.py --devices 0 1
+```
+
+The script compiles the TileLang kernels into device binaries, initializes an
+owned two-rank UB_MEM mesh, checks a device-side peer copy, then launches
+AllGather + GEMM and compares both rank outputs against a CPU reference.
+No C++ executable, per-operator Host library, or prebuilt AIBIN is required.
+The native adapter does not build or launch arbitrary Host code. The selected
+CANN runtime must match the SDK used to build TileLang; a compatible peer link
+and a successful HCCL channel initialization are still required.
+
+This replaces the C++ runner as the default **two-card correctness** entry.
+The runner and historical cases below remain useful for profiling, serial vs.
+overlap controls, or transport diagnosis. Four-card, Jetty and MC2 runtime
+migration are not part of this first step.
+
+## Historical P0 and diagnostic workflows
+
 
 本目录对应 `design/distributed-interface-design.md` 的 P0。TileLang
 基线为 PR #4399 的 `c53d14b9`；接口后端按设计文档使用 HCCL

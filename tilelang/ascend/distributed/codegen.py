@@ -159,8 +159,8 @@ def compile_device(artifact: P0Source, *, path_target=None, jetty_include=None, 
     ain = headers / "comm_api" / "aicore"
     version = bisheng.get_cann_version(home)
     if artifact.backend in {"aiv_ub_mem", "aiv_ub_mem_mesh"}:
-        if not home or not (version == "9.1.0" or version.startswith("9.1.0.")):
-            raise RuntimeError("AIV UB_MEM P0 requires the CANN 9.1.0 SDK")
+        if not home or not any(version == v or version.startswith(v + ".") for v in ("9.1.0", "9.2.1")):
+            raise RuntimeError("AIV UB_MEM P0 requires CANN 9.1.0 or 9.2.1")
     elif artifact.backend == "jetty":
         if artifact.jetty_requires_validation and not experimental_jetty:
             raise RuntimeError("Jetty Get, ordered release, payload acquire and explicit schedules are hardware-validation only")

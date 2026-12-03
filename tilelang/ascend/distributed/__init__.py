@@ -112,7 +112,7 @@ def _stream_on_device(stream, device):
     return _stream_handle(stream)
 
 
-def init_mesh(devices, mesh_shape, *, library):
+def init_mesh(devices, mesh_shape, *, library=None):
     """Initialize the opt-in standalone CANN 9.1 UB_MEM backend."""
     with _lock:
         if _world is not None:

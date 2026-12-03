@@ -1,4 +1,4 @@
-"""Standalone, single-process CANN 9.1 Host runtime for AOT Pull kernels."""
+"""Standalone, single-process CANN Host runtime for AOT Pull kernels."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from threading import RLock
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+
+from ._host_library import host_library_path
 
 _P, _I, _U, _Q, _S = C.c_void_p, C.c_int32, C.c_uint32, C.c_uint64, C.c_size_t
 _OUT = C.POINTER(_P)
@@ -38,7 +40,8 @@ def _bind(lib, name, *types):
 
 class _Native:
     def __init__(self, library):
-        acl, hccl, shim = C.CDLL("libascendcl.so"), C.CDLL("libhccl.so"), C.CDLL(str(Path(library).resolve()))
+        shim = C.CDLL(host_library_path(library))
+        acl, hccl = C.CDLL("libascendcl.so"), C.CDLL("libhccl.so")
         for short, name, types in (
             ("init", "aclInit", (_P,)),
             ("finalize", "aclFinalize", ()),
@@ -428,7 +431,7 @@ def require_no_standalone_mesh():
             raise RuntimeError("Finalize the standalone mesh before initializing a legacy world")
 
 
-def init_mesh(devices, mesh_shape, *, library):
+def init_mesh(devices, mesh_shape, *, library=None):
     """Start one experimental standalone mesh. Do not mix with another ACL owner."""
     global _owner
     with _owner_lock:
