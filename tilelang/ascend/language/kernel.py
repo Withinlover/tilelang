@@ -1,8 +1,8 @@
 """Ascend NPU dialect of ``T.Kernel``.
 
 Ascend owns its launch surface. The NPU launch is a 1-D grid of AI cores with
-no SIMT thread domain at kernel scope, so this dialect's ``Kernel`` declares
-``prelude`` and nothing else: passing ``threads=`` or ``cluster_dims=`` is
+no SIMT thread domain at kernel scope, so this dialect's ``Kernel`` declares a local core grid, optionally
+with a logical rank mesh: passing ``threads=`` or ``cluster_dims=`` is
 rejected by Python itself rather than by a runtime probe inside the shared
 launch path. Thread domains are declared explicitly *inside* the kernel body by
 ``T.SimtVF(threads=...)`` (real threadIdx scopes) or ``T.SimdVF()`` (register
@@ -137,9 +137,12 @@ def get_thread_extents() -> list[int]:
 
 @kernel_launch_factory
 def Kernel(
-    *blocks: int | tirx.PrimExpr,
+    *grid: int | tirx.PrimExpr,
     prelude: str | None = None,
-) -> KernelLaunchFrame:
+    mesh: tuple[int, ...] | None = None,
+    blocks: int | None = None,
+    mixed: bool = False,
+):
     """Construct a kernel launch frame for Ascend: a 1-D grid of AI cores.
 
     The grid becomes the NPU core index (``blockIdx.x``). There is no SIMT
@@ -150,13 +153,21 @@ def Kernel(
 
     Parameters
     ----------
-    *blocks : int | PrimExpr
+    *grid : int | PrimExpr
         Extent of the 1-D core grid. Exactly one dimension is allowed; a
         multi-dimensional launch is rejected here rather than silently
         flattened downstream.
     prelude : str, optional
         AscendC source injected before the generated kernel, e.g. ``#include``
         lines or helper functions.
+    mesh : tuple[int, ...], optional
+        Logical rank mesh in communicator order. Use with ``blocks=``;
+        binds coordinates followed by the local block ID. No cross-rank
+        launch or barrier is implied.
+    blocks : int, optional
+        Positive static local grid extent for a mesh launch.
+    mixed : bool, optional
+        Use the existing one-active-AIV mixed frame for a mesh launch.
 
     Examples
     --------
@@ -167,9 +178,17 @@ def Kernel(
                 for i in T.Parallel(128):
                     out[bx * 128 + i] = x[bx * 128 + i] * 2.0
     """
-    if len(blocks) != 1:
-        raise ValueError(f"Ascend targets a 1-D core grid: T.Kernel(N) takes exactly one grid extent. Got {len(blocks)}-D: {blocks}.")
-    return launch_kernel(blocks, prelude=prelude)
+    if mesh is not None:
+        if grid:
+            raise TypeError("T.Kernel(mesh=...) requires blocks=, not a positional grid")
+        from .distributed import Kernel as MeshKernel
+
+        return MeshKernel(mesh=mesh, blocks=blocks, mixed=mixed, prelude=prelude)
+    if blocks is not None or mixed:
+        raise TypeError("blocks= and mixed=True require mesh=")
+    if len(grid) != 1:
+        raise ValueError(f"Ascend targets a 1-D core grid: T.Kernel(N) takes exactly one grid extent. Got {len(grid)}-D: {grid}.")
+    return launch_kernel(grid, prelude=prelude)
 
 
 @kernel_launch_factory

@@ -41,6 +41,7 @@ class _Work:
     token: tirx.Var
     kind: str
     peer: tirx.PrimExpr | None
+    destination: _Remote | None = None
 
 
 def _unwrap(value):
@@ -63,7 +64,7 @@ def world_size():
 
 @kernel_launch_factory
 @contextmanager
-def Kernel(*, mesh, blocks: int, mixed: bool = False):
+def Kernel(*, mesh, blocks: int, mixed: bool = False, prelude: str | None = None):
     """Bind logical mesh coordinates followed by the local block ID.
 
     Mesh is a static shape (1 or 2 dimensions). The host establishes
@@ -80,7 +81,7 @@ def Kernel(*, mesh, blocks: int, mixed: bool = False):
     if type(mixed) is not bool:
         raise TypeError("mixed must be a bool")
     _T.func_attr({"tl.distributed.mesh_shape": list(mesh)})
-    frame = MixedKernel(blocks, sids=1) if mixed else LocalKernel(blocks)
+    frame = MixedKernel(blocks, sids=1, prelude=prelude) if mixed else LocalKernel(blocks, prelude=prelude)
     with frame as binding:
         bx = binding[0] if mixed else binding
         r = rank()
@@ -171,16 +172,16 @@ def _match(a, b):
         raise ValueError("Transfer source and destination must have matching tile shapes")
 
 
-def _submit(name, *args, peer=None):
+def _submit(name, *args, peer=None, destination=None):
     # Emit once at submission, not on TD.wait or each reuse of a Work.
-    return _T.meta_var(_Work(_T.bind(_call(name, "handle", *args)), name, peer))
+    return _T.meta_var(_Work(_T.bind(_call(name, "handle", *args)), name, peer, destination))
 
 
 def _write(name, src, remote_dst):
     src = _region(src, signal=False)
     ref = _remote(remote_dst, signal=False)
     _match(src, ref.region)
-    return _submit(name, to_tile_region(src, "r"), _operand(ref, "w"), peer=ref.peer)
+    return _submit(name, to_tile_region(src, "r"), _operand(ref, "w"), peer=ref.peer, destination=ref)
 
 
 def put(src, remote_dst):
