@@ -15,7 +15,7 @@ from tilelang.contrib import bisheng
 @pytest.fixture(scope="module")
 def fixtures():
     root = Path(__file__).resolve().parents[3]
-    return runpy.run_path(str(root / "examples/ascend/p0_communication/ag_gemm_codegen.py"))
+    return runpy.run_path(str(root / "testing/ascend/fixtures/distributed/ag_gemm_codegen.py"))
 
 
 def test_standard_jit_rejects_unbound_distributed_windows(fixtures):
@@ -64,7 +64,7 @@ def test_emits_exact_offset_tail_and_empty_payload(fixtures):
 
 def test_rejects_aic_only_and_multi_block():
     root = Path(__file__).resolve().parents[3]
-    cube = runpy.run_path(str(root / "examples/ascend/p0_communication/ag_gemm_frontend.py"))["ag_gemm_two_rank"]
+    cube = runpy.run_path(str(root / "testing/ascend/fixtures/distributed/ag_gemm_frontend.py"))["ag_gemm_two_rank"]
     with pytest.raises(tilelang.tvm.error.InternalError, match="requires a vector kernel"):
         export_source(cube)
 
@@ -222,7 +222,7 @@ def test_pull_sweep_shapes_and_abi(fixtures, rows, cols):
 @pytest.mark.parametrize("cols", [128, 256])
 def test_official_shape_uses_packed_wire_abi_and_local_first_schedule(cols):
     root = Path(__file__).resolve().parents[3]
-    make = runpy.run_path(str(root / "examples/ascend/p0_communication/ag_gemm_official_schedule.py"))[
+    make = runpy.run_path(str(root / "testing/ascend/fixtures/distributed/ag_gemm_official_schedule.py"))[
         "make_official_shape"
     ]
     serial, interleaved, local_first = [

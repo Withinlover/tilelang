@@ -184,3 +184,33 @@ def test_manifest_rejects_mixed_pair(tmp_path):
     binary.with_suffix(".aibin.json").write_text('{"version": 1, "backend": "aiv_ub_mem_mesh", "binary_sha256": "bad"}')
     with pytest.raises(ValueError, match="digest mismatch"):
         dist.load_mesh(binary)
+
+
+def test_mesh_default_uses_built_adapter(monkeypatch):
+    calls = []
+    fake = Fake()
+
+    def native(library):
+        calls.append(library)
+        return fake
+
+    monkeypatch.setattr(m, "_Native", native)
+    mesh = dist.init_mesh([2, 0], (2,))
+    try:
+        assert calls == [None]
+    finally:
+        dist.finalize(mesh=mesh)
+
+
+def test_host_library_lookup_and_missing_build(monkeypatch):
+    from tilelang.ascend.distributed import _host_library as host
+
+    monkeypatch.setattr(host, "find_lib_path", lambda name: "/build/lib/lib" + name + ".so")
+    assert host.host_library_path() == "/build/lib/libtilelang_ascend_distributed_host.so"
+
+    def missing(_):
+        raise RuntimeError("not built")
+
+    monkeypatch.setattr(host, "find_lib_path", missing)
+    with pytest.raises(RuntimeError, match="TILELANG_ASCEND_DISTRIBUTED_HOST=ON"):
+        host.host_library_path()

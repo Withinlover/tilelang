@@ -110,3 +110,24 @@ def test_compiled_python_mesh_bundle(cases, tmp_path):
     assert loaded.device_params == ("A", "Inbox", "Out", "W")
     assert loaded._remote == {"A"}
     assert loaded._binary == compiled._binary == path.read_bytes()
+
+
+def test_two_card_gemm_reuses_mesh_abi():
+    cases = runpy.run_path(str(EXAMPLE))
+    func = cases["make_ag_gemm_mesh"](ranks=2, blocks=28)
+    artifact = export_source(func, backend=BACKEND)
+    assert artifact.mesh_shape == (2,)
+    assert artifact.blocks == 28
+    assert artifact.symbol == "ag_gemm_mesh_ep2_28_kernel"
+    assert artifact.device_params == ("A", "Inbox", "Out", "W")
+
+
+@pytest.mark.parametrize("ranks", [2, 4])
+def test_python_example_uses_one_mesh_for_copy_and_gemm(monkeypatch, ranks):
+    monkeypatch.syspath_prepend(str(EXAMPLE.parent))
+    example = runpy.run_path(str(EXAMPLE.parent / "ag_gemm_distributed.py"))
+    copy = export_source(example["make_peer_copy"](ranks), backend=BACKEND)
+    gemm = export_source(example["make_ag_gemm_mesh"](ranks=ranks, blocks=28), backend=BACKEND)
+    assert copy.mesh_shape == gemm.mesh_shape == (ranks,)
+    assert copy.device_params == ("A", "Out")
+    assert gemm.device_params == ("A", "Inbox", "Out", "W")

@@ -1,5 +1,6 @@
 """Ascend950 distributed P0 AOT export, separate from the ordinary JIT ABI."""
 
+import os
 from dataclasses import dataclass
 from math import prod
 from pathlib import Path
@@ -159,14 +160,19 @@ def compile_device(artifact: P0Source, *, path_target=None, jetty_include=None, 
     ain = headers / "comm_api" / "aicore"
     version = bisheng.get_cann_version(home)
     if artifact.backend in {"aiv_ub_mem", "aiv_ub_mem_mesh"}:
-        if not home or not (version == "9.1.0" or version.startswith("9.1.0.")):
-            raise RuntimeError("AIV UB_MEM P0 requires the CANN 9.1.0 SDK")
+        if not home or not any(version == v or version.startswith(v + ".") for v in ("9.1.0", "9.2.1")):
+            raise RuntimeError("AIV UB_MEM P0 requires CANN 9.1.0 or 9.2.1")
     elif artifact.backend == "jetty":
         if artifact.jetty_requires_validation and not experimental_jetty:
             raise RuntimeError("Jetty Get, ordered release, payload acquire and explicit schedules are hardware-validation only")
-        jetty_include = Path(jetty_include) if jetty_include is not None else ain
+        if jetty_include is None:
+            jetty_include = os.environ.get("TILELANG_ASCEND_JETTY_INCLUDE") or ain
+        jetty_include = Path(jetty_include)
         if not (jetty_include / "jetty" / "hcomm_jetty.h").is_file():
-            raise RuntimeError("Jetty requires matching asc-comm Jetty device headers; none in this SDK")
+            raise RuntimeError(
+                f"Jetty requires matching asc-comm device headers; jetty/hcomm_jetty.h not found in {jetty_include}. "
+                "Use the SDK headers or set TILELANG_ASCEND_JETTY_INCLUDE to a matching development include root."
+            )
     elif artifact.backend in {"mc2_aicpu_ts", "mc2_ccu"}:
         if not (headers / "adv_api" / "hccl" / "hccl.h").is_file():
             raise RuntimeError("MC2 requires the selected CANN SDK Hccl device API")
@@ -204,9 +210,10 @@ def compile_device(artifact: P0Source, *, path_target=None, jetty_include=None, 
         # The SDK reads the scalar tiling buffer through its internal types.
         # 9.3.T1 otherwise folds the CCU AllGather path into a loop in -O2.
         options.append("-fno-strict-aliasing")
-    if artifact.backend in {"jetty", "mc2_aicpu_ts", "mc2_ccu"} and version.startswith("9.3."):
-        # Bisheng 15 advertises concepts but rejects libstdc++ 13's
-        # constrained std::pair assignment in CCE device compilation.
+    jetty_921 = artifact.backend == "jetty" and (version == "9.2.1" or version.startswith("9.2.1."))
+    if jetty_921 or (artifact.backend in {"jetty", "mc2_aicpu_ts", "mc2_ccu"} and version.startswith("9.3.")):
+        # These Bisheng/libstdc++ combinations reject constrained std::pair
+        # assignment in CCE device compilation.
         # Disable the library feature test, not C++20 syntax.
         options.append("-U__cpp_concepts")
     return bisheng.compile_ascend(

@@ -1,10 +1,6 @@
 """Two-rank EP2 v2 litmus: queue batches, signals and both kinds of Read."""
 
-import argparse
-from pathlib import Path
-
 from tilelang.ascend import language as T
-from tilelang.ascend.distributed.codegen import compile_device, export_source
 
 
 @T.prim_func
@@ -47,18 +43,3 @@ def jetty_protocol(
         T.acquire(Pull[128:])
         for i in T.serial(256):
             Out[6, i] = Pull[i]
-
-
-if __name__ == "__main__":
-    cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("output", type=Path)
-    cli.add_argument("--jetty-include", type=Path)
-    args = cli.parse_args()
-    artifact = export_source(jetty_protocol, backend="jetty")
-    assert artifact.device_params == ("Flag", "Inbox", "Out", "Pull", "Src")
-    args.output.mkdir(exist_ok=True, parents=True)
-    (args.output / "jetty_protocol.asc").write_text(artifact.source)
-    compile_device(
-        artifact, path_target=args.output / "jetty_protocol.aibin",
-        jetty_include=args.jetty_include, experimental_jetty=True,
-    )

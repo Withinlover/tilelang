@@ -164,7 +164,7 @@ def test_pull_ag_gemm_frontend():
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[3]
-    kernel = runpy.run_path(str(root / "examples/ascend/p0_communication/ag_gemm_frontend.py"))["ag_gemm_two_rank"]
+    kernel = runpy.run_path(str(root / "testing/ascend/fixtures/distributed/ag_gemm_frontend.py"))["ag_gemm_two_rank"]
     order = []
 
     def visit(node):
