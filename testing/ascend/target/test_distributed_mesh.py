@@ -120,3 +120,14 @@ def test_two_card_gemm_reuses_mesh_abi():
     assert artifact.blocks == 28
     assert artifact.symbol == "ag_gemm_mesh_ep2_28_kernel"
     assert artifact.device_params == ("A", "Inbox", "Out", "W")
+
+
+@pytest.mark.parametrize("ranks", [2, 4])
+def test_python_example_uses_one_mesh_for_copy_and_gemm(monkeypatch, ranks):
+    monkeypatch.syspath_prepend(str(EXAMPLE.parent))
+    example = runpy.run_path(str(EXAMPLE.parent / "ag_gemm_distributed.py"))
+    copy = export_source(example["make_peer_copy"](ranks), backend=BACKEND)
+    gemm = export_source(example["make_ag_gemm_mesh"](ranks=ranks, blocks=28), backend=BACKEND)
+    assert copy.mesh_shape == gemm.mesh_shape == (ranks,)
+    assert copy.device_params == ("A", "Out")
+    assert gemm.device_params == ("A", "Inbox", "Out", "W")

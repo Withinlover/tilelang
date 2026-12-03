@@ -1,6 +1,6 @@
 # Ascend distributed examples
 
-## Two-card AllGather + GEMM (Python)
+## Two- and four-card AllGather + GEMM (Python)
 
 Build TileLang once with the matching CANN SDK enabled, using its normal
 source build. The reusable native adapter is compiled by that build, not by
@@ -26,17 +26,31 @@ python examples/ascend/p0_communication/ag_gemm_2card.py --devices 0 1
 ```
 
 The script compiles the TileLang kernels into device binaries, initializes an
-owned two-rank UB_MEM mesh, checks a device-side peer copy, then launches
-AllGather + GEMM and compares both rank outputs against a CPU reference.
+owned UB_MEM mesh, checks a device-side peer copy, then launches
+AllGather + GEMM and compares every rank output against a CPU reference.
 No C++ executable, per-operator Host library, or prebuilt AIBIN is required.
 The native adapter does not build or launch arbitrary Host code. The selected
 CANN runtime must match the SDK used to build TileLang; a compatible peer link
 and a successful HCCL channel initialization are still required.
 
-This replaces the C++ runner as the default **two-card correctness** entry.
-The runner and historical cases below remain useful for profiling, serial vs.
-overlap controls, or transport diagnosis. Four-card, Jetty and MC2 runtime
-migration are not part of this first step.
+On a shared server, if HCCL reports that its default NPU listener (16666)
+is already bound, select process-local dynamic NPU ports. For example, the
+four-card correctness run on 950DT + CANN 9.2.1 uses:
+
+```bash
+HCCL_NPU_SOCKET_PORT_RANGE=auto \
+  python examples/ascend/p0_communication/ag_gemm_distributed.py --devices 0 1 2 3
+```
+
+Do not stop another workload or change system port settings. Use the logical
+IDs of four healthy, low-load devices. Dynamic ports resolve a listen-port
+conflict, not a missing UB_MEM link. The mesh requires a link to every peer;
+HCCL initialization succeeding does not by itself prove the windows work.
+See [HCCL NPU socket port settings](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/commlib/hcclug/docs/en/user_guide/hccl_env/HCCL_NPU_SOCKET_PORT_RANGE.md).
+
+The C++ runners and historical cases below remain useful for profiling,
+serial vs. overlap controls, or transport diagnosis. This example does not
+change the Jetty or MC2 runtime.
 
 ## Historical P0 and diagnostic workflows
 
