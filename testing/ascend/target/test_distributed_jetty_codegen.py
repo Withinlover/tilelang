@@ -4,7 +4,6 @@ import pytest
 
 from tilelang.ascend import language as T
 from tilelang.ascend.distributed.codegen import compile_device, export_source
-from tilelang.ascend.language import distributed as TD
 from tilelang.ascend.transform.distributed_jetty import lower_distributed_hcomm_to_jetty, lower_distributed_to_hcomm
 from tilelang.backend.module import create_backend_context
 from tilelang.engine.lower import _prepare_device_codegen_mod, lower_to_host_device_ir
@@ -19,16 +18,16 @@ def jetty_roundtrip(
     Out: T.Tensor((256,), "int32"),
 ):
     with T.Kernel(1):
-        peer = 1 - TD.rank()
-        r0 = TD.put(Src[0:128], TD.remote(Inbox[0:128], peer=peer))
-        r1 = TD.put(Src[128:256], TD.remote(Inbox[128:256], peer=peer))
-        ready = TD.signal(TD.remote(Flag[0], peer=peer), 2**32 + 1, after=(r0, r1))
-        TD.wait(ready)
-        TD.wait_signal(Flag[0], 2**32 + 1, acquire=(Inbox[0:128], Inbox[128:256]))
+        peer = 1 - T.rank()
+        r0 = T.put(Src[0:128], T.remote(Inbox[0:128], peer=peer))
+        r1 = T.put(Src[128:256], T.remote(Inbox[128:256], peer=peer))
+        ready = T.signal(T.remote(Flag[0], peer=peer), 2**32 + 1, after=(r0, r1))
+        T.wait(ready)
+        T.wait_signal(Flag[0], 2**32 + 1, acquire=(Inbox[0:128], Inbox[128:256]))
         for i in T.serial(256):
             Out[i] = Inbox[i] + 1
-        r2 = TD.get(TD.remote(Src, peer=peer), Inbox)
-        TD.wait(r2)
+        r2 = T.get(T.remote(Src, peer=peer), Inbox)
+        T.wait(r2)
 
 
 def _calls(mod):
@@ -54,13 +53,13 @@ def test_three_tir_stages_and_codegen():
     def effects(mod):
         return [name for name, _ in _calls(mod) if name not in {"remote", "region", "rank"}]
 
-    assert effects(semantic) == ["put", "put", "signal_epoch", "wait", "wait_signal", "get", "wait"]
+    assert effects(semantic) == ["put", "put", "signal_epoch", "hcomm_wait_transport", "wait_signal", "get", "wait"]
     assert effects(channel) == [
         "hcomm_write",
         "hcomm_write",
         "hcomm_release",
         "hcomm_notify",
-        "hcomm_wait_visible",
+        "hcomm_wait_transport",
         "hcomm_poll",
         "hcomm_acquire",
         "hcomm_acquire",
@@ -75,7 +74,7 @@ def test_three_tir_stages_and_codegen():
         "jetty_release",
         "jetty_signal",
         "jetty_commit",
-        "jetty_wait",
+        "jetty_wait_transport",
         "jetty_poll",
         "jetty_acquire",
         "jetty_acquire",
@@ -114,28 +113,28 @@ def test_signal_rejects_other_rank():
         @T.prim_func
         def bad(X: T.Tensor((128,), "int32"), F: T.Tensor((1,), "uint64")):
             with T.Kernel(1):
-                p = TD.put(X, TD.remote(X, peer=1))
-                TD.signal(TD.remote(F[0], peer=0), 1, after=p)
+                p = T.put(X, T.remote(X, peer=1))
+                T.signal(T.remote(F[0], peer=0), 1, after=p)
 
 
 def test_signal_rejects_get_request():
-    with pytest.raises(Exception, match="expects TD.put"):
+    with pytest.raises(Exception, match="expects T.put"):
 
         @T.prim_func
         def bad(X: T.Tensor((128,), "int32"), F: T.Tensor((1,), "uint64")):
             with T.Kernel(1):
-                p = TD.get(TD.remote(X, peer=1), X)
-                TD.signal(TD.remote(F[0], peer=1), 1, after=p)
+                p = T.get(T.remote(X, peer=1), X)
+                T.signal(T.remote(F[0], peer=1), 1, after=p)
 
 
 def test_single_dependency_and_control_only_wait():
     @T.prim_func
     def single(X: T.Tensor((128,), "int32"), F: T.Tensor((1,), "uint64")):
         with T.Kernel(1):
-            p = TD.put(X, TD.remote(X, peer=1))
-            s = TD.signal(TD.remote(F[0], peer=1), 9, after=p)
-            TD.wait(s)
-            TD.wait_signal(F[0], 9)
+            p = T.put(X, T.remote(X, peer=1))
+            s = T.signal(T.remote(F[0], peer=1), 9, after=p)
+            T.wait(s)
+            T.wait_signal(F[0], 9)
 
     src = export_source(single, backend="jetty")
     assert src.source.count(".Release(") == 1
@@ -144,13 +143,13 @@ def test_single_dependency_and_control_only_wait():
 
 
 def test_duplicate_dependency_is_rejected():
-    with pytest.raises(Exception, match="Duplicate TD.signal"):
+    with pytest.raises(Exception, match=r"Duplicate T\.signal"):
 
         @T.prim_func
         def bad(X: T.Tensor((128,), "int32"), F: T.Tensor((1,), "uint64")):
             with T.Kernel(1):
-                p = TD.put(X, TD.remote(X, peer=1))
-                TD.signal(TD.remote(F[0], peer=1), 1, after=(p, p))
+                p = T.put(X, T.remote(X, peer=1))
+                T.signal(T.remote(F[0], peer=1), 1, after=(p, p))
 
 
 def test_explicit_jetty_batch_shares_protocol_and_codegen():
@@ -196,71 +195,29 @@ def test_explicit_jetty_batch_shares_protocol_and_codegen():
             export_source(func, backend=backend)
 
 
-@pytest.mark.parametrize("case", ["missing", "reversed", "partial", "wait_before_commit", "branch", "auto_submit", "channel_submit"])
-def test_rejects_unclosed_or_reordered_explicit_jetty_batch(case):
-    # The five invalid shapes use the same writes and differ only in how
-    # the schedule is assembled. The macros inline into the lexical block.
-    @T.macro
-    def missing(a, b):
-        T.evaluate(0)
-
-    @T.macro
-    def reversed_order(a, b):
-        TD.jetty.commit(b, a)
-
-    @T.macro
-    def partial(a, b):
-        TD.jetty.commit(a)
-
-    @T.macro
-    def premature_wait(a, b):
-        TD.wait(a)
-        TD.jetty.commit(a, b)
-
-    @T.macro
-    def branch(a, b):
-        if TD.rank() == 0:
-            TD.jetty.commit(a, b)
-
-    @T.macro
-    def auto_submit(a, X, Y):
-        auto = TD.get(TD.remote(X[64:128], peer=1), Y[64:128])
-        TD.wait(auto)
-        TD.jetty.commit(a)
-
-    @T.macro
-    def channel_submit(a, X, Y):
-        auto = TD.hcomm.read(TD.remote(X[64:128], peer=1), Y[64:128])
-        TD.hcomm.wait(auto)
-        TD.jetty.commit(a)
-
-    if case in ("auto_submit", "channel_submit"):
-        submit = auto_submit if case == "auto_submit" else channel_submit
-
-        @T.prim_func
-        def interleaved(X: T.Tensor((128,), "int32"), Y: T.Tensor((128,), "int32")):
-            with T.Kernel(1):
-                a = TD.jetty.enqueue_write(X[0:64], TD.remote(Y[0:64], peer=1))
-                submit(a, X, Y)
-
-        with pytest.raises(ValueError, match="contiguous enqueue/commit"):
-            export_source(interleaved, backend="jetty")
-        return
-
-    schedule = {
-        "missing": missing,
-        "reversed": reversed_order,
-        "partial": partial,
-        "wait_before_commit": premature_wait,
-        "branch": branch,
-    }[case]
-
+@pytest.mark.parametrize("case", ["missing", "wait_before_commit", "branch", "auto_submit", "channel_submit", "empty"])
+def test_rejects_unclosed_explicit_jetty_batch(case):
     @T.prim_func
     def invalid(X: T.Tensor((128,), "int32"), Y: T.Tensor((128,), "int32")):
         with T.Kernel(1):
-            a = TD.jetty.enqueue_write(X[0:64], TD.remote(Y[0:64], peer=1))
-            b = TD.jetty.enqueue_write(X[64:128], TD.remote(Y[64:128], peer=1))
-            schedule(a, b)
+            q = T.queue(0, owner=0)
+            queued = T.channel(1, queue=q)
+            if case == "empty":
+                T.commit(q)
+            a = T.enqueue_write(queued, X[:64], T.remote(Y[:64], peer=1))
+            if case == "wait_before_commit":
+                T.wait(a)
+                T.commit(q)
+            elif case == "branch":
+                if T.rank() == 0:
+                    T.commit(q)
+            elif case == "auto_submit":
+                T.wait(T.get(T.remote(X[64:], peer=1), Y[64:]))
+                T.commit(q)
+            elif case == "channel_submit":
+                ch = T.channel(1)
+                T.wait(T.read(ch, T.remote(X[64:], peer=1), Y[64:]))
+                T.commit(q)
 
     with pytest.raises(ValueError, match="Jetty (commit|staged)"):
         export_source(invalid, backend="jetty")
@@ -276,21 +233,27 @@ def _three_layers(func):
 
 
 def test_channel_read_and_write_share_the_same_tir():
-    def make_func(write, read):
+    def make_func(use_channel):
         @T.prim_func
         def read_write(X: T.Tensor((128,), "int32"), Y: T.Tensor((128,), "int32")):
             with T.Kernel(1):
-                peer = 1 - TD.rank()
-                ch = TD.hcomm.channel(peer)
-                w = write(X, TD.hcomm.remote(Y, channel=ch))
-                TD.wait(w)
-                r = read(TD.hcomm.remote(X, channel=ch), Y)
-                TD.wait(r)
+                peer = 1 - T.rank()
+                ch = T.channel(peer)
+                if use_channel:
+                    w = T.write(ch, X, T.remote(Y, peer=peer))
+                    T.wait(w)
+                    r = T.read(ch, T.remote(X, peer=peer), Y)
+                    T.wait(r)
+                    T.acquire(Y)
+                else:
+                    w = T.put(X, T.remote(Y, peer=peer))
+                    T.wait(w)
+                    r = T.get(T.remote(X, peer=peer), Y)
+                    T.wait(r)
 
         return read_write
 
-    high = make_func(TD.put, TD.get)
-    mid = make_func(TD.hcomm.write, TD.hcomm.read)
+    high, mid = make_func(False), make_func(True)
     front_hi, channel_hi, target_hi = _three_layers(high)
     front_mid, channel_mid, target_mid = _three_layers(mid)
 
@@ -298,12 +261,13 @@ def test_channel_read_and_write_share_the_same_tir():
         return [name for name, _ in _calls(mod) if name not in {"rank", "region", "remote"}]
 
     assert effects(front_hi) == ["put", "wait", "get", "wait"]
-    assert effects(front_mid) == ["hcomm_write", "wait", "hcomm_read", "wait"]
-    assert effects(channel_mid) == ["hcomm_write", "hcomm_wait_visible", "hcomm_read", "hcomm_wait_visible"]
-    assert effects(target_mid) == ["jetty_write", "jetty_commit", "jetty_wait", "jetty_read", "jetty_commit", "jetty_wait"]
-    ir.assert_structural_equal(channel_hi, channel_mid)
-    ir.assert_structural_equal(target_hi, target_mid)
-    assert export_source(high, backend="jetty") == export_source(mid, backend="jetty")
+    assert effects(front_mid) == ["hcomm_write", "hcomm_wait_transport", "hcomm_read", "hcomm_wait_transport", "hcomm_acquire"]
+    # The submissions and doorbells share lowering, the Work completion does not.
+    for hi, mi in ((channel_hi, channel_mid), (target_hi, target_mid)):
+        names = {"hcomm_write", "hcomm_read", "jetty_write", "jetty_read", "jetty_commit"}
+        assert [op for op in effects(hi) if op in names] == [op for op in effects(mi) if op in names]
+    assert effects(target_hi)[-1] == "jetty_wait"
+    assert effects(target_mid)[-2:] == ["jetty_wait_transport", "jetty_acquire"]
 
 
 def test_mixed_protocol_preserves_work_join_and_jetty_commit():
@@ -339,22 +303,23 @@ def test_mixed_protocol_preserves_work_join_and_jetty_commit():
     generated = export_source(funcs[1], backend="jetty").source
     assert generated.count(".PublishBatch(") == 1
     assert generated.index(".Release(") < generated.index(".EnqueueRead(")
-    assert generated.index(".EnqueueRead(") < generated.index(".PublishBatch(") < generated.index(".WaitTransport(")
-    assert generated.index(".WaitTransport(") < generated.rindex(".Acquire(")
+    assert generated.index(".EnqueueRead(") < generated.index(".PublishBatch(") < generated.rindex(".WaitTransport(")
+    assert generated.rindex(".WaitTransport(") < generated.rindex(".Acquire(")
 
 
 def test_explicit_hcomm_signal_and_visibility_use_the_same_jetty_runtime():
     @T.prim_func
     def channel_protocol(X: T.Tensor((128,), "int32"), Y: T.Tensor((128,), "int32"), F: T.Tensor((1,), "uint64")):
         with T.Kernel(1):
-            ch = TD.hcomm.channel(1 - TD.rank())
-            w = TD.hcomm.write(X, TD.hcomm.remote(Y, channel=ch))
-            dst = TD.hcomm.remote(F[0], channel=ch)
-            TD.hcomm.release(dst, w)
-            notify = TD.hcomm.notify(dst, 2**32 + 9)
-            TD.hcomm.wait(notify)
-            TD.hcomm.poll(F[0], 2**32 + 9)
-            TD.hcomm.acquire(Y)
+            peer = 1 - T.rank()
+            ch = T.channel(peer)
+            w = T.write(ch, X, T.remote(Y, peer=peer))
+            dst = T.remote(F[0], peer=peer)
+            T.release(after=w)
+            notify = T.notify(ch, dst, 2**32 + 9)
+            T.wait(notify)
+            T.poll(F[0], 2**32 + 9)
+            T.acquire(Y)
 
     art = export_source(channel_protocol, backend="jetty")
     markers = (".EnqueueWrite(", ".Release(", ".EnqueueSignal(", ".WaitTransport(", ".PollGeneration(", ".Acquire(")

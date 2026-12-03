@@ -16,8 +16,8 @@ for the wider feature and performance contract.
 - Local expert work is placed after the dispatch doorbell and before waiting
   on incoming data. This is the intended overlap window, not a measured speedup.
 - The destination evaluates the selected affine expert stand-ins, accumulates
-  weighted contributions per token and sends them back with `TD.hcomm.write`.
-  `TD.signal` and `TD.wait_signal` provide ordered handoff and read visibility;
+  weighted contributions per token and sends them back with `T.write`.
+  `T.signal` and `T.wait_signal` provide ordered handoff and read visibility;
   a final ACK allows the next generation to reuse the receive buffers.
 - The host oracle independently checks the received activation/route/weight
   packets, the final weighted outputs in original token order, and guard
@@ -26,7 +26,7 @@ for the wider feature and performance contract.
   direction at the routing level and a skewed reverse direction. The test
   still transmits fixed-size padded buffers, even for an empty direction.
 
-The communications use the existing three DSL tiers without any new TD
+The communications span the three existing semantic tiers without any new DSL
 intrinsic or bespoke device communication kernel. The source does explicitly
 use an Ascend C DDR fence and TileLang's scalar GM-bypass store helper for
 locally produced outboxes before posting the Jetty WQE. This is a candidate

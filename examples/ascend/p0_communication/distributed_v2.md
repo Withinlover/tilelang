@@ -1,8 +1,8 @@
 # TileLang Distributed v2 alignment spike
 
-This branch preserves existing `TD.*` examples as compatibility fixtures.
-New Ascend DSL uses `import tilelang.ascend.language as T`. It does not change
-the CUDA dialect or fold the separate communication semantics into one op.
+The Ascend DSL uses `import tilelang.ascend.language as T`.
+The migration removes the previous Python namespace and aliases. The CUDA
+dialect and the separate compiler levels are unchanged.
 
 ## 1. Ascend surface and visibility
 

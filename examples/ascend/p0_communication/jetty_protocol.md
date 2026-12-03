@@ -9,9 +9,9 @@ the Jetty launch ABI.
 
 | Level | DSL entry | Compiler contract |
 | --- | --- | --- |
-| Peer/window (AIN style) | `TD.get/put/wait/signal/wait_signal` | Describes data movement and protocol dependencies between ranks without choosing an SQ or knowing the CQ. |
-| Channel (CommRW style) | `TD.hcomm.channel/remote/read/write/wait/release/notify/poll/acquire` | Controls channel transfer, ordering, notification and visibility. The backend chooses submission policy. |
-| Queue (Jetty style) | `TD.jetty.enqueue_*/commit/wait/release/poll/acquire` | Emits Jetty target TIR directly. The caller owns the explicit enqueue/commit boundary. |
+| Peer/window (AIN style) | `T.get/put/wait/signal/wait_signal` | Describes data movement and protocol dependencies between ranks without choosing an SQ or knowing the CQ. |
+| Channel (CommRW style) | `T.channel/read/write/release/notify/poll/acquire` | Controls channel transfer, ordering, notification and visibility. The backend chooses submission policy. |
+| Queue (Jetty style) | `T.queue/enqueue_*/commit` | Emits Jetty target TIR directly. The caller owns the explicit enqueue/commit boundary. |
 
 After ordinary Ascend device passes, `LowerDistributedToHcomm` rewrites
 Get/Put to the same Hcomm Read/Write TIR used by direct channel calls.
@@ -19,9 +19,9 @@ It expands `signal(after=...)` into Release (if there are dependencies) and
 Notify, and `wait_signal(acquire=...)` into an exact-generation Poll followed
 by Acquire on each listed region. A signal only writes an inline uint64
 generation; it never copies payload. Dependent writes may come from any
-layer but must use distinct Work tokens and the same peer. `TD.wait` retains
-the visible-completion contract (including acquire for Read);
-`TD.hcomm.wait` and `TD.jetty.wait` only wait for transport completion.
+layer but must use distinct Work tokens and the same peer. `T.wait` dispatches
+by Work kind: a window Get includes acquire; channel and queued Read require
+a separate `T.acquire` before ordinary loads.
 
 `LowerDistributedHcommToJetty` selects enqueue and publication commands
 for channel transfers and notify, and lowers completion, release, poll and
@@ -94,12 +94,14 @@ it does not establish a clean production resource lifecycle.
 The same kernel can opt into batching just its two payload writes:
 
 ```python
-a = TD.jetty.enqueue_write(Src[r, 0:128], TD.remote(Inbox[0:128], peer=peer))
-b = TD.jetty.enqueue_write(Src[r, 128:256], TD.remote(Inbox[128:256], peer=peer))
-TD.jetty.commit(a, b)
-ready = TD.signal(TD.remote(Flag[64], peer=peer), epoch, after=(a, b))
-TD.wait(ready)
-TD.wait_signal(Flag[64], epoch, acquire=(Inbox[0:128], Inbox[128:256]))
+q = T.queue(0, owner=0)
+ch = T.channel(peer, queue=q)
+a = T.enqueue_write(ch, Src[r, :128], T.remote(Inbox[:128], peer=peer))
+b = T.enqueue_write(ch, Src[r, 128:], T.remote(Inbox[128:], peer=peer))
+T.commit(q)
+ready = T.signal(T.remote(Flag[64], peer=peer), epoch, after=(a, b))
+T.wait(ready)
+T.wait_signal(Flag[64], epoch, acquire=(Inbox[:128], Inbox[128:]))
 ```
 
 Run the same fixture with `--batch-writes` to select this schedule. The
@@ -125,22 +127,17 @@ fixture; it is not a throughput measurement.
 
 ## Explicit read, inline signal, and visibility controls
 
-The experimental `TD.jetty` namespace now exposes three staged request
-kinds, `enqueue_write`, `enqueue_read`, and `enqueue_signal`. A straight-line
-batch can mix independent requests for one peer and publishes them with
-`commit(*works)`, one doorbell for nonempty payload. The compiler rejects
-partial/reordered commits, missing commits, and intervening statements
-between staged requests and commit. It is not a protocol verifier.
+`T.enqueue_write`, `T.enqueue_read` and `T.enqueue_signal` stage requests
+on an explicitly bound queue. `T.commit(q)` publishes the consecutive batch
+in enqueue order; the compiler rejects missing commits, empty batches and
+intervening statements. It does not verify the application protocol.
 
-`TD.jetty.wait(work)` waits for transport completion but does not acquire
-payload. For Read, follow it with `TD.jetty.acquire(dst)` before an ordinary
-load, or use `TD.wait(work)` instead, which retains automatic acquire.
-`TD.jetty.release(remote_slot, *writes)` orders committed writes before
-a later notification but does not update the slot. Publish a dependent
-ready generation separately after release. `TD.jetty.poll(slot, epoch)`
-checks an exact generation but does not acquire payload; use explicit
-`acquire(*regions)` afterwards. The caller owns payload/flag correspondence
-and reuse, and must supply exclusively owned, clean, aligned cache lines.
+For an explicit Read, `T.wait(work)` waits for transport; follow it with
+`T.acquire(dst)` before an ordinary load. `T.release(after=...)` orders
+committed writes before notification but does not update the slot.
+`T.poll(slot, epoch)` only checks the exact generation. The caller owns
+payload/flag correspondence and reuse, and must supply exclusively owned,
+clean, aligned cache lines.
 
 Use `python examples/ascend/p0_communication/jetty_explicit_protocol.py
 build/jetty-explicit --compile` to build the all-explicit fixture with the
@@ -157,13 +154,13 @@ wrap-around stress and throughput are not covered by this run.
 ## Mixed three-layer protocol
 
 Use the same fixture with `--mixed-layers` and the same host runner. The
-fixture writes the first shard with `TD.put` and the second with
-`TD.hcomm.write`. Both Work tokens feed one `TD.signal(after=...)`.
+fixture writes the first shard with `T.put` and the second with
+`T.write`. Both Work tokens feed one `T.signal(after=...)`.
 The receiver waits, acquires, checks ordinary and bypass-loaded payloads,
 then sends an acknowledgement before the next epoch. The final pull uses
-`TD.jetty.enqueue_read → commit → wait → acquire`.
+`T.enqueue_read → commit → wait → acquire`.
 
 All three entrances may be used in one kernel. But a single SQ doorbell
 publishes the entire staged prefix: enqueue and explicit commit must be
-contiguous in the same block. An automatic TD or Hcomm submit while a Jetty
+contiguous in the same block. An automatic window or channel submit while a Jetty
 batch is staged is therefore rejected before lowering adds any auto-commit.

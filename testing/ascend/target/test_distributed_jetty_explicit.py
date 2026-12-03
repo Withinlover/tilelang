@@ -4,7 +4,6 @@ from examples.ascend.p0_communication.jetty_explicit_protocol import jetty_proto
 from examples.ascend.p0_communication.jetty_protocol import make_jetty_protocol
 from tilelang.ascend import language as T
 from tilelang.ascend.distributed.codegen import compile_device, export_source
-from tilelang.ascend.language import distributed as TD
 
 
 def test_explicit_protocol_reuses_abi_and_effects():
@@ -32,27 +31,32 @@ def test_explicit_protocol_reuses_abi_and_effects():
         export_source(jetty_protocol, backend="ain")
 
 
-def test_high_level_wait_on_explicit_read_still_acquires():
+def test_wait_on_explicit_read_requires_separate_acquire():
     @T.prim_func
     def mixed(Src: T.Tensor((64,), "int32"), Dst: T.Tensor((64,), "int32")):
         with T.Kernel(1):
-            r = TD.jetty.enqueue_read(TD.remote(Src, peer=1), Dst)
-            TD.jetty.commit(r)
-            TD.wait(r)
+            q = T.queue(0, owner=0)
+            ch = T.channel(1, queue=q)
+            r = T.enqueue_read(ch, T.remote(Src, peer=1), Dst)
+            T.commit(q)
+            T.wait(r)
 
     src = export_source(mixed, backend="jetty").source
-    assert src.index(".EnqueueRead(") < src.index(".PublishBatch(") < src.index(".WaitCompletion(")
+    assert src.index(".EnqueueRead(") < src.index(".PublishBatch(") < src.index(".WaitTransport(")
+    assert ".WaitCompletion(" not in src and ".Acquire(" not in src
 
 
 def test_independent_read_and_signal_can_share_a_batch():
     @T.prim_func
     def independent(Src: T.Tensor((64,), "int32"), Dst: T.Tensor((64,), "int32"), F: T.Tensor((1,), "uint64")):
         with T.Kernel(1):
-            r = TD.jetty.enqueue_read(TD.remote(Src, peer=1), Dst)
-            s = TD.jetty.enqueue_signal(TD.remote(F[0], peer=1), 1)
-            TD.jetty.commit(r, s)
-            TD.jetty.wait(s)
-            TD.jetty.acquire(Dst)
+            q = T.queue(0, owner=0)
+            ch = T.channel(1, queue=q)
+            _r = T.enqueue_read(ch, T.remote(Src, peer=1), Dst)
+            s = T.enqueue_signal(ch, T.remote(F[0], peer=1), 1)
+            T.commit(q)
+            T.wait(s)
+            T.acquire(Dst)
 
     src = export_source(independent, backend="jetty").source
     assert src.index(".EnqueueRead(") < src.index(".EnqueueSignal(") < src.index(".PublishBatch(")
@@ -60,14 +64,16 @@ def test_independent_read_and_signal_can_share_a_batch():
 
 
 def test_release_rejects_read():
-    with pytest.raises(Exception, match="expects TD.put"):
+    with pytest.raises(Exception, match="requires at least one write Work"):
 
         @T.prim_func
         def bad(Src: T.Tensor((64,), "int32"), Dst: T.Tensor((64,), "int32"), F: T.Tensor((1,), "uint64")):
             with T.Kernel(1):
-                r = TD.jetty.enqueue_read(TD.remote(Src, peer=1), Dst)
-                TD.jetty.commit(r)
-                TD.jetty.release(TD.remote(F[0], peer=1), r)
+                q = T.queue(0, owner=0)
+                ch = T.channel(1, queue=q)
+                r = T.enqueue_read(ch, T.remote(Src, peer=1), Dst)
+                T.commit(q)
+                T.release(after=r)
 
 
 def test_poll_requires_uint64_slot():
@@ -76,17 +82,19 @@ def test_poll_requires_uint64_slot():
         @T.prim_func
         def bad(F: T.Tensor((1,), "int32")):
             with T.Kernel(1):
-                TD.jetty.poll(F[0], 1)
+                T.poll(F[0], 1)
 
 
 def test_cannot_wait_before_commit():
     @T.prim_func
     def bad(Src: T.Tensor((64,), "int32"), Dst: T.Tensor((64,), "int32")):
         with T.Kernel(1):
-            r = TD.jetty.enqueue_read(TD.remote(Src, peer=1), Dst)
-            TD.jetty.wait(r)
-            TD.jetty.commit(r)
-            TD.jetty.acquire(Dst)
+            q = T.queue(0, owner=0)
+            ch = T.channel(1, queue=q)
+            r = T.enqueue_read(ch, T.remote(Src, peer=1), Dst)
+            T.wait(r)
+            T.commit(q)
+            T.acquire(Dst)
 
     with pytest.raises(ValueError, match="contiguous enqueue/commit"):
         export_source(bad, backend="jetty")

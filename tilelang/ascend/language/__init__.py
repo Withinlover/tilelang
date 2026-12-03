@@ -67,7 +67,6 @@ from .tile_schedule import (  # noqa: F401
 )
 from .frame import Cube, CubeFrame, SimdVF, SimdVFFrame, SimtVF, SimtVFFrame, Vector, VectorFrame  # noqa: F401
 
-from . import distributed as distributed  # noqa: F401
 from .communication import *  # noqa: F401,F403
 from .communication import __all__ as _COMMUNICATION_ALL
 from .mc2 import *  # noqa: F401,F403

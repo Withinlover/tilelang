@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from tvm import arith, tirx
 from tvm.script import tirx as _T
 
-from .distributed import _call, _region, _unwrap
+from ._communication import _call, _region, _unwrap
 from tilelang.utils.language import to_tile_region
 
 __all__ = ("mc2_all_gather", "mc2_commit", "mc2_wait")

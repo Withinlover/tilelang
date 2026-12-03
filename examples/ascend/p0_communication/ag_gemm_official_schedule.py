@@ -7,7 +7,6 @@ from pathlib import Path
 
 from tilelang.ascend import language as T
 from tilelang.ascend.distributed.codegen import P0Source, compile_device, export_source
-from tilelang.ascend.language import distributed as TD
 
 
 def make_official_shape(cols: int, schedule: str):
@@ -27,7 +26,7 @@ def make_official_shape(cols: int, schedule: str):
         Out: T.Tensor((4096, cols), "float16"),
     ):
         with T.MixedKernel(1, sids=1):
-            rank = TD.rank()
+            rank = T.rank()
             peer = 1 - rank
 
             with T.Cube():
@@ -78,10 +77,10 @@ def make_official_shape(cols: int, schedule: str):
                     # The test launcher aliases these packed int32 windows
                     # with the FP16 inputs/inbox: two FP16 elements per word.
                     # Pull copies bits and the AIC reads the FP16 view.
-                    work = TD.get(
-                        TD.remote(A_wire[row : row + 256, :], peer=peer), Inbox_wire[row : row + 256, :]
+                    work = T.get(
+                        T.remote(A_wire[row : row + 256, :], peer=peer), Inbox_wire[row : row + 256, :]
                     )
-                    TD.wait(work)
+                    T.wait(work)
                     if all_first:
                         T.ascend_cross_core_set_flag(4, "PIPE_MTE3", i + 2)
                     else:

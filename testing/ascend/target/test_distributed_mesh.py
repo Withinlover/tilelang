@@ -9,7 +9,6 @@ from tvm.error import InternalError
 from tilelang.ascend import distributed as dist
 from tilelang.ascend import language as T
 from tilelang.ascend.distributed.codegen import compile_device, export_source
-from tilelang.ascend.language import distributed as TD
 from tilelang.contrib import bisheng
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "examples/ascend/p0_communication/ag_gemm_mesh.py"
@@ -23,7 +22,7 @@ def cases():
 
 @pytest.mark.parametrize("shape", [(0,), (-1, 4), (), [4], (2, 2, 2), (True,), (2.0,)])
 def test_rejects_invalid_mesh(shape):
-    with pytest.raises(ValueError, match="static extents"), TD.Kernel(mesh=shape, blocks=32):
+    with pytest.raises(ValueError, match="static extents"), T.Kernel(mesh=shape, blocks=32):
         pytest.fail("invalid mesh accepted")
 
 
@@ -63,8 +62,8 @@ def test_rejects_invalid_export(cases):
 
     @T.prim_func
     def bad_mesh_size(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
-        with TD.Kernel(mesh=(1,), blocks=1) as (rank, bx):
-            TD.wait(TD.get(TD.remote(A, peer=rank + 1 + bx), B))
+        with T.Kernel(mesh=(1,), blocks=1) as (rank, bx):
+            T.wait(T.get(T.remote(A, peer=rank + 1 + bx), B))
 
     with pytest.raises(ValueError, match="2 to 16 ranks"):
         export_source(bad_mesh_size, backend=BACKEND)
@@ -72,9 +71,9 @@ def test_rejects_invalid_export(cases):
     @T.prim_func
     def legacy(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
         with T.Kernel(2):
-            TD.wait(TD.get(TD.remote(A, peer=1 - TD.rank()), B))
+            T.wait(T.get(T.remote(A, peer=1 - T.rank()), B))
 
-    with pytest.raises(ValueError, match="requires TD.Kernel"):
+    with pytest.raises(ValueError, match="requires T.Kernel"):
         export_source(legacy, backend=BACKEND)
     with pytest.raises(InternalError, match="exactly one block"):
         export_source(legacy, backend="aiv_ub_mem")

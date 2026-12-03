@@ -5,27 +5,24 @@ from pathlib import Path
 
 from tilelang.ascend import language as T
 from tilelang.ascend.distributed.codegen import compile_device, export_source
-from tilelang.ascend.language import distributed as TD
 
 
 def make_jetty_protocol(*, batch_writes=False, mixed_layers=False):
     if batch_writes and mixed_layers:
         raise ValueError("Choose either explicit batch writes or the mixed-layer protocol")
-    write = TD.jetty.enqueue_write if batch_writes else TD.put
-    commit = TD.jetty.commit if batch_writes else lambda *_: None
-    write_second = TD.hcomm.write if mixed_layers else write
-
     @T.macro
     def explicit_pull(Src, Pull, peer):
-        rd = TD.jetty.enqueue_read(TD.remote(Src[1, :], peer=peer), Pull)
-        TD.jetty.commit(rd)
-        TD.jetty.wait(rd)
-        TD.jetty.acquire(Pull)
+        q = T.queue(0, owner=0)
+        ch = T.channel(peer, queue=q)
+        rd = T.enqueue_read(ch, T.remote(Src[1, :], peer=peer), Pull)
+        T.commit(q)
+        T.wait(rd)
+        T.acquire(Pull)
 
     @T.macro
     def automatic_pull(Src, Pull, peer):
-        rd = TD.get(TD.remote(Src[1, :], peer=peer), Pull)
-        TD.wait(rd)
+        rd = T.get(T.remote(Src[1, :], peer=peer), Pull)
+        T.wait(rd)
 
     pull = explicit_pull if mixed_layers else automatic_pull
 
@@ -38,8 +35,12 @@ def make_jetty_protocol(*, batch_writes=False, mixed_layers=False):
         Out: T.Tensor((8, 256), "int32"),
     ):
         with T.Kernel(1):
-            peer = 1 - TD.rank()
-            ch = TD.hcomm.channel(peer)
+            peer = 1 - T.rank()
+            if batch_writes:
+                q = T.queue(0, owner=0)
+                queued = T.channel(peer, queue=q)
+            if mixed_layers:
+                ch = T.channel(peer)
             Out[7, 0] = 1
             for r in T.serial(2):
                 epoch = T.Cast("uint64", r) * T.uint64(4294967296) + T.uint64(1)
@@ -47,26 +48,34 @@ def make_jetty_protocol(*, batch_writes=False, mixed_layers=False):
                     Out[3 * r, i] = Inbox[i]
                 # Each receiver first reads the stale generation. The arm
                 # handshake prevents either sender from publishing too early.
-                arm = TD.signal(TD.remote(Flag[0], peer=peer), epoch)
-                TD.wait(arm)
+                arm = T.signal(T.remote(Flag[0], peer=peer), epoch)
+                T.wait(arm)
                 Out[7, 0] = r * 10 + 2
-                TD.wait_signal(Flag[0], epoch)
+                T.wait_signal(Flag[0], epoch)
                 Out[7, 0] = r * 10 + 3
-                wr0 = write(Src[r, 0:128], TD.remote(Inbox[0:128], peer=peer))
-                wr1 = write_second(Src[r, 128:256], TD.hcomm.remote(Inbox[128:256], channel=ch))
-                commit(wr0, wr1)
-                ready = TD.signal(TD.remote(Flag[64], peer=peer), epoch, after=(wr0, wr1))
-                TD.wait(ready)
+                if batch_writes:
+                    wa = T.enqueue_write(queued, Src[r, :128], T.remote(Inbox[:128], peer=peer))
+                    wb = T.enqueue_write(queued, Src[r, 128:], T.remote(Inbox[128:], peer=peer))
+                    T.commit(q)
+                    T.wait(T.signal(T.remote(Flag[64], peer=peer), epoch, after=(wa, wb)))
+                else:
+                    wa = T.put(Src[r, :128], T.remote(Inbox[:128], peer=peer))
+                    if mixed_layers:
+                        wb = T.write(ch, Src[r, 128:], T.remote(Inbox[128:], peer=peer))
+                        T.wait(T.signal(T.remote(Flag[64], peer=peer), epoch, after=(wa, wb)))
+                    else:
+                        wb = T.put(Src[r, 128:], T.remote(Inbox[128:], peer=peer))
+                        T.wait(T.signal(T.remote(Flag[64], peer=peer), epoch, after=(wa, wb)))
                 Out[7, 0] = r * 10 + 4
-                TD.wait_signal(Flag[64], epoch, acquire=(Inbox[0:128], Inbox[128:256]))
+                T.wait_signal(Flag[64], epoch, acquire=(Inbox[0:128], Inbox[128:256]))
                 Out[7, 0] = r * 10 + 5
                 for i in T.serial(256):
                     Out[3 * r + 1, i] = Inbox[i]
                     Out[3 * r + 2, i] = T.call_extern("int32", "tl::read_gm_bypass_dcache", T.address_of(Inbox[i]))
-                ack = TD.signal(TD.remote(Flag[128], peer=peer), epoch)
-                TD.wait(ack)
+                ack = T.signal(T.remote(Flag[128], peer=peer), epoch)
+                T.wait(ack)
                 Out[7, 0] = r * 10 + 6
-                TD.wait_signal(Flag[128], epoch)
+                T.wait_signal(Flag[128], epoch)
                 Out[7, 0] = r * 10 + 7
             pull(Src, Pull, peer)
             Out[7, 0] = 90

@@ -7,7 +7,6 @@ import pytest
 
 import tilelang.ascend.language as T
 from tilelang import tvm
-from tilelang.ascend.language import distributed as TD
 from tilelang.backend.module import create_backend_context
 from tilelang.engine.lower import _prepare_device_codegen_mod, lower_to_host_device_ir
 
@@ -44,9 +43,9 @@ def _assert_waits_use_submitted_work(func):
 
     tirx.stmt_functor.post_order_visit(func.body, record)
     for call in _calls(func.body):
-        if call.op.name == DIST + "wait":
+        if call.op.name in {DIST + "wait", DIST + "hcomm_wait_transport"}:
             assert isinstance(call.args[0], tirx.Var)
-            assert bindings[call.args[0]].op.name in {DIST + name for name in ("put", "get", "put_signal", "signal")}
+            assert bindings[call.args[0]].op.name in {DIST + name for name in ("put", "get", "signal_epoch")}
 
 
 def _assert_descriptor(call, *, base, count, mask, offset=None):
@@ -67,34 +66,17 @@ def test_ag_gemm_protocol_order_survives_all_passes(auto):
     seq = []
     for call in calls:
         op = call.op.name
-        if op in {DIST + name for name in ("put_signal", "wait_until", "wait", "signal")}:
+        if op in {DIST + name for name in ("get", "wait")}:
             seq.append(op.removeprefix(DIST))
         elif op == "tl.ascend_gemm_l1":
             seq.append("gemm")
         elif op == "tl.ascend_copy_gm_to_cbuf":
             addr = call.args[1].args[0]
             seq.append("copy_" + addr.buffer.data.name)
-    assert seq == [
-        "copy_W",
-        "wait_until",
-        "put_signal",
-        "copy_A",
-        "gemm",
-        "wait",
-        "wait_until",
-        "copy_Inbox",
-        "gemm",
-        "signal",
-        "wait",
-    ]
-    (pub,) = [c for c in calls if c.op.name == DIST + "put_signal"]
-    _assert_descriptor(pub.args[0], base="A", count=32768, mask=1)
-    _assert_descriptor(pub.args[1].args[0], base="Inbox", count=32768, mask=2)
-    _assert_descriptor(pub.args[2].args[0], base="Ready", count=1, mask=3)
-    waits = [c for c in calls if c.op.name == DIST + "wait_until"]
-    for c, signal in zip(waits, ("Ack", "Ready")):
-        _assert_descriptor(c.args[0], base=signal, count=1, mask=3)
-        assert c.args[1].dtype == "uint64"
+    assert seq == ["copy_W", "get", "copy_A", "gemm", "wait", "copy_Inbox", "gemm"]
+    (get,) = [c for c in calls if c.op.name == DIST + "get"]
+    _assert_descriptor(get.args[0].args[0], base="A", count=32768, mask=1)
+    _assert_descriptor(get.args[1], base="Inbox", count=32768, mask=2)
     read_only = [kernel.params[int(i)].name for i in kernel.attrs["tl.readonly_param_indices"]]
     assert set(read_only) == {"A", "W"}
     _assert_waits_use_submitted_work(kernel)
@@ -110,29 +92,30 @@ def test_query_put_get_short_tail_and_empty_publication():
         Ack: T.Tensor((2,), "uint64"),
     ):
         with T.Kernel(1):
-            peer = (TD.rank() + 1) % TD.world_size()
-            w = TD.put(X[8:15], TD.remote(Box[1:8], peer=peer))
-            TD.wait(w)
-            TD._legacy_wait_until(Ready[1], value=2**32 + 7)
-            TD.wait(TD.get(TD.remote(Box[1:8], peer=peer), Local[2:9]))
-            TD.wait(TD._legacy_put_signal(X[16:16], TD.remote(Box[16:16], peer=peer), signal=TD.remote(Ready[1], peer=peer)))
-            TD.wait(TD._legacy_signal(TD.remote(Ack[1], peer=peer)))
+            peer = (T.rank() + 1) % T.world_size()
+            w = T.put(X[8:15], T.remote(Box[1:8], peer=peer))
+            T.wait(w)
+            T.wait_signal(Ready[1], 2**32 + 7)
+            T.wait(T.get(T.remote(Box[1:8], peer=peer), Local[2:9]))
+            empty = T.put(X[16:16], T.remote(Box[16:16], peer=peer))
+            T.wait(T.signal(T.remote(Ready[1], peer=peer), 2**32 + 7, after=empty))
+            T.wait(T.signal(T.remote(Ack[1], peer=peer), 2**32 + 7))
 
     kernel = _lower(rma)["rma_kernel"]
     calls = [c for c in _calls(kernel.body) if c.op.name.startswith(DIST)]
     names = {c.op.name.removeprefix(DIST) for c in calls}
-    assert names == {"rank", "world_size", "remote", "put", "get", "wait", "signal", "put_signal", "wait_until", "region"}
-    (put,) = [c for c in calls if c.op.name == DIST + "put"]
+    assert names == {"rank", "world_size", "remote", "put", "get", "wait", "signal_epoch", "hcomm_wait_transport", "wait_signal", "region"}
+    put, empty = [c for c in calls if c.op.name == DIST + "put"]
     _assert_descriptor(put.args[0], base="X", offset=8, count=7, mask=1)
     _assert_descriptor(put.args[1].args[0], base="Box", offset=1, count=7, mask=2)
     (get,) = [c for c in calls if c.op.name == DIST + "get"]
     _assert_descriptor(get.args[0].args[0], base="Box", offset=1, count=7, mask=1)
     _assert_descriptor(get.args[1], base="Local", offset=2, count=7, mask=2)
-    (empty_pub,) = [c for c in calls if c.op.name == DIST + "put_signal"]
-    _assert_descriptor(empty_pub.args[0], base="X", offset=16, count=0, mask=1)
-    _assert_descriptor(empty_pub.args[1].args[0], base="Box", offset=16, count=0, mask=2)
-    _assert_descriptor(empty_pub.args[2].args[0], base="Ready", offset=1, count=1, mask=3)
-    (ready_wait,) = [c for c in calls if c.op.name == DIST + "wait_until"]
+    empty_pub, _ = [c for c in calls if c.op.name == DIST + "signal_epoch"]
+    _assert_descriptor(empty.args[0], base="X", offset=16, count=0, mask=1)
+    _assert_descriptor(empty.args[1].args[0], base="Box", offset=16, count=0, mask=2)
+    _assert_descriptor(empty_pub.args[0].args[0], base="Ready", offset=1, count=1, mask=2)
+    (ready_wait,) = [c for c in calls if c.op.name == DIST + "wait_signal"]
     assert ready_wait.args[1].dtype == "uint64" and ready_wait.args[1].value == 2**32 + 7
     read_only = {kernel.params[int(i)].name for i in kernel.attrs["tl.readonly_param_indices"]}
     assert read_only == {"X"}
@@ -150,9 +133,9 @@ def test_plain_sibling_still_uses_same_automatic_pipeline():
     @T.prim_func
     def publish(S: T.Tensor((1,), "uint64")):
         with T.Kernel(1):
-            TD.wait(TD._legacy_signal(TD.remote(S[0], peer=1)))
+            T.wait(T.signal(T.remote(S[0], peer=1), 1))
 
     alone = _lower(local_copy)["local_copy_kernel"]
     pair = _lower(tvm.IRModule({"local_copy": local_copy, "publish": publish}))
     ir.assert_structural_equal(alone, pair["local_copy_kernel"], map_free_vars=True)
-    assert any(c.op.name == DIST + "signal" for c in _calls(pair["publish_kernel"].body))
+    assert any(c.op.name == DIST + "signal_epoch" for c in _calls(pair["publish_kernel"].body))

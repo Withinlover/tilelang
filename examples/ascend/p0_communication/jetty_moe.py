@@ -1,11 +1,10 @@
-"""Two-rank MoE dispatch/combine spike using only the existing public TD tiers."""
+"""Two-rank MoE dispatch/combine spike using only the public Ascend communication primitives."""
 
 import argparse
 from pathlib import Path
 
 from tilelang.ascend import language as T
 from tilelang.ascend.distributed.codegen import compile_device, export_source
-from tilelang.ascend.language import distributed as TD
 
 
 @T.prim_func
@@ -19,9 +18,11 @@ def jetty_protocol(
     # One AIV per rank. The host supplies top-2 assignments, not an already
     # packed dispatch buffer. Each token has at most one packet per peer.
     with T.Kernel(1):
-        rank = TD.rank()
+        rank = T.rank()
         peer = 1 - rank
-        ch = TD.hcomm.channel(peer)
+        ch = T.channel(peer)
+        q = T.queue(0, owner=0)
+        queued = T.channel(peer, queue=q)
         for step in T.serial(2):
             epoch = T.Cast("uint64", step) * T.uint64(4294967296) + T.uint64(1)
             Out[7, 0] = 10 * step + 1
@@ -83,9 +84,9 @@ def jetty_protocol(
                     )
                 )
             T.evaluate(T.call_extern("void", "AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>"))
-            w0 = TD.jetty.enqueue_write(Out[0, 0:128], TD.remote(Inbox[0:128], peer=peer))
-            w1 = TD.jetty.enqueue_write(Out[0, 128:256], TD.remote(Inbox[128:256], peer=peer))
-            TD.jetty.commit(w0, w1)
+            w0 = T.enqueue_write(queued, Out[0, 0:128], T.remote(Inbox[0:128], peer=peer))
+            w1 = T.enqueue_write(queued, Out[0, 128:256], T.remote(Inbox[128:256], peer=peer))
+            T.commit(q)
             Out[7, 0] = 10 * step + 2
             # Local expert work is independent of the peer packet delivery.
             # Affine stand-in with integer /4 fixed-point routing weights.
@@ -103,9 +104,9 @@ def jetty_protocol(
                     Src[step, 131 + 4 * t] * ((e1 + 2) * x + 16 * (e1 + 1)),
                     0,
                 )
-            dispatch = TD.signal(TD.remote(Flag[0], peer=peer), epoch, after=(w0, w1))
-            TD.wait(dispatch)
-            TD.wait_signal(Flag[0], epoch, acquire=Inbox)
+            dispatch = T.signal(T.remote(Flag[0], peer=peer), epoch, after=(w0, w1))
+            T.wait(dispatch)
+            T.wait_signal(Flag[0], epoch, acquire=Inbox)
             Out[7, 0] = 10 * step + 3
             for i in T.serial(256):
                 Out[step + 4, i] = Inbox[i]
@@ -129,16 +130,16 @@ def jetty_protocol(
                     )
                 )
             T.evaluate(T.call_extern("void", "AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>"))
-            result = TD.hcomm.write(Out[1, 0:128], TD.hcomm.remote(Pull[0:128], channel=ch))
-            combine = TD.signal(TD.remote(Flag[64], peer=peer), epoch, after=result)
-            TD.wait(combine)
-            TD.wait_signal(Flag[64], epoch, acquire=Pull[0:128])
+            result = T.write(ch, Out[1, 0:128], T.remote(Pull[0:128], peer=peer))
+            combine = T.signal(T.remote(Flag[64], peer=peer), epoch, after=result)
+            T.wait(combine)
+            T.wait_signal(Flag[64], epoch, acquire=Pull[0:128])
             Out[7, 0] = 10 * step + 4
             for i in T.serial(128):
                 Out[step + 2, i] = (Out[step + 2, i] + Pull[i]) // 4
-            ack = TD.signal(TD.remote(Flag[128], peer=peer), epoch)
-            TD.wait(ack)
-            TD.wait_signal(Flag[128], epoch)
+            ack = T.signal(T.remote(Flag[128], peer=peer), epoch)
+            T.wait(ack)
+            T.wait_signal(Flag[128], epoch)
             Out[7, 0] = 10 * step + 5
 
 

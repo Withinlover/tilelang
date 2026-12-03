@@ -1,4 +1,4 @@
-"""Lower peer-level TD through shared channel TIR to the Jetty target.
+"""Lower peer-level communication through shared channel TIR to the Jetty target.
 
 The passes run on the device PrimFunc after ordinary Ascend lowering.
 Explicit Jetty work enters target TIR directly, and is verified before
@@ -53,7 +53,7 @@ def _verify_stage(body, allowed, stage):
 
 @tirx.transform.prim_func_pass(opt_level=0, name="tl.LowerDistributedToHcomm")
 def lower_distributed_to_hcomm(func, _mod, _ctx):
-    """Expand TD protocols into the same channel effects emitted by TD.hcomm."""
+    """Expand peer/window protocols into the shared channel effects."""
 
     def rewrite(node):
         if isinstance(node, tirx.Bind):
@@ -101,13 +101,11 @@ def _verify_explicit_batches(body):
                 staged.append(stmt)
             elif isinstance(stmt, tirx.Evaluate) and _name(stmt.value) == "jetty_commit_batch":
                 args = stmt.value.args
-                if len(args) == 1 and isinstance(args[0], tirx.IntImm):
-                    if args[0].value != 0:
-                        raise ValueError("EP2 Jetty only binds queue slot 0")
-                    args = [bind.var for bind in staged]
-                    resolved[stmt.value] = args
-                if not 1 <= len(args) <= 8 or len(args) != len(staged) or any(not var.same_as(bind.var) for var, bind in zip(args, staged)):
-                    raise ValueError("Jetty commit must cover every staged request once in enqueue order")
+                if len(args) != 1 or not isinstance(args[0], tirx.IntImm) or args[0].value != 0:
+                    raise ValueError("Jetty commit must name EP2 queue slot 0")
+                if not 1 <= len(staged) <= 8:
+                    raise ValueError("Jetty commit requires a non-empty batch of at most eight requests")
+                resolved[stmt.value] = [bind.var for bind in staged]
                 verified.update(x.value for x in staged)
                 verified.add(stmt.value)
                 staged.clear()

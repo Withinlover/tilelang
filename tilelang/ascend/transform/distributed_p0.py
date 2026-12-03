@@ -40,7 +40,7 @@ def _lower_region(arg, *, remotely_mutable=False):
 
 @tirx.transform.prim_func_pass(opt_level=0, name="tl.PrepareDistributedP0")
 def prepare_distributed_p0(func, _mod, _ctx):
-    """Mark TD functions and preserve buffer identity, offsets and zero extent."""
+    """Mark distributed functions and preserve buffer identity, offsets and zero extent."""
     detected = False
     dual_copy = False
 
@@ -73,7 +73,7 @@ def prepare_distributed_p0(func, _mod, _ctx):
     if not detected:
         return func
     if dual_copy:
-        raise ValueError("Ascend distributed P0 does not support combining TD with T.dual_copy in the same kernel")
+        raise ValueError("Ascend distributed P0 does not support combining distributed communication with T.dual_copy in the same kernel")
     return func.with_body(body).with_attr(PRESERVE_ORDER, True)
 
 

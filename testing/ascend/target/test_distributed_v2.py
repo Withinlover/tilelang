@@ -138,3 +138,8 @@ def test_signal_sample_and_quiet_do_not_acquire_payload():
     assert ".Acquire(" not in src
     assert ".PollGeneration(" not in src
     assert ".Publish(" not in src
+
+
+def test_commit_rejects_old_work_argument_form():
+    with pytest.raises(TypeError, match="expects a T.queue handle"):
+        T.commit(object())

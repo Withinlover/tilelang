@@ -1,4 +1,4 @@
-"""Compile the toy EP algorithm using the real shared TD/Hcomm/Jetty AOT path."""
+"""Compile the toy EP algorithm using the real shared communication AOT path."""
 
 from examples.ascend.p0_communication.jetty_moe import jetty_protocol
 from tilelang.ascend.distributed.codegen import export_source

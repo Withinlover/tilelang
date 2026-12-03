@@ -53,9 +53,9 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
     shape = tuple(int(v) for v in (func.attrs.get("tl.distributed.mesh_shape", ()) if func.attrs else ()))
     if mesh:
         if not shape or len(shape) > 2 or any(v < 1 for v in shape) or not 2 <= prod(shape) <= 16:
-            raise ValueError("Mesh export requires TD.Kernel with 2 to 16 ranks")
+            raise ValueError("Mesh export requires T.Kernel with 2 to 16 ranks")
     elif shape:
-        raise ValueError("TD.Kernel requires backend='aiv_ub_mem_mesh'")
+        raise ValueError("T.Kernel requires backend='aiv_ub_mem_mesh'")
     context = create_backend_context("ascend", None, "auto")
     with context.target:
         _, device, _, _, _ = lower_to_host_device_ir(func, context)
@@ -204,12 +204,11 @@ def compile_device(artifact: P0Source, *, path_target=None, jetty_include=None, 
         # The SDK reads the scalar tiling buffer through its internal types.
         # 9.3.T1 otherwise folds the CCU AllGather path into a loop in -O2.
         options.append("-fno-strict-aliasing")
-    if artifact.backend in {"jetty", "mc2_aicpu_ts", "mc2_ccu"}:
-        if version.startswith("9.3."):
-            # Bisheng 15 advertises concepts but rejects libstdc++ 13's
-            # constrained std::pair assignment in CCE device compilation.
-            # Disable the library feature test, not C++20 syntax.
-            options.append("-U__cpp_concepts")
+    if artifact.backend in {"jetty", "mc2_aicpu_ts", "mc2_ccu"} and version.startswith("9.3."):
+        # Bisheng 15 advertises concepts but rejects libstdc++ 13's
+        # constrained std::pair assignment in CCE device compilation.
+        # Disable the library feature test, not C++20 syntax.
+        options.append("-U__cpp_concepts")
     return bisheng.compile_ascend(
         artifact.source,
         npu_arch="dav-3510",

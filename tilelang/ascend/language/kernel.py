@@ -21,7 +21,6 @@ from tilelang import _ffi_api
 from tilelang.jit.exceptions import JITNoBuilderError
 from tilelang.language.kernel import (
     FrameStack,
-    KernelLaunchFrame,
     get_block_binding,
     get_block_bindings,
     get_block_extent,
@@ -181,9 +180,9 @@ def Kernel(
     if mesh is not None:
         if grid:
             raise TypeError("T.Kernel(mesh=...) requires blocks=, not a positional grid")
-        from .distributed import Kernel as MeshKernel
+        from ._communication import _mesh_kernel
 
-        return MeshKernel(mesh=mesh, blocks=blocks, mixed=mixed, prelude=prelude)
+        return _mesh_kernel(mesh=mesh, blocks=blocks, mixed=mixed, prelude=prelude)
     if blocks is not None or mixed:
         raise TypeError("blocks= and mixed=True require mesh=")
     if len(grid) != 1:
