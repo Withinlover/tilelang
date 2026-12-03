@@ -154,7 +154,7 @@ def test_duplicate_dependency_is_rejected():
 
 def test_explicit_jetty_batch_shares_protocol_and_codegen():
     # Run the exact same payload/ready/ACK/Get protocol with two schedules.
-    from examples.ascend.p0_communication.jetty_protocol import make_jetty_protocol
+    from testing.ascend.fixtures.distributed.jetty_protocol import make_jetty_protocol
 
     func = make_jetty_protocol(batch_writes=True)
     ctx = create_backend_context("ascend", None, "auto")
@@ -271,7 +271,7 @@ def test_channel_read_and_write_share_the_same_tir():
 
 
 def test_mixed_protocol_preserves_work_join_and_jetty_commit():
-    from examples.ascend.p0_communication.jetty_protocol import make_jetty_protocol
+    from testing.ascend.fixtures.distributed.jetty_protocol import make_jetty_protocol
 
     funcs = [make_jetty_protocol(), make_jetty_protocol(mixed_layers=True)]
     _, automatic, _ = _three_layers(funcs[0])

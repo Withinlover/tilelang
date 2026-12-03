@@ -60,7 +60,7 @@ def _assert_descriptor(call, *, base, count, mask, offset=None):
 @pytest.mark.parametrize("auto", [True, False], ids=["default", "manual"])
 def test_ag_gemm_protocol_order_survives_all_passes(auto):
     root = Path(__file__).resolve().parents[3]
-    ag_gemm = runpy.run_path(str(root / "examples/ascend/p0_communication/ag_gemm_frontend.py"))["ag_gemm_two_rank"]
+    ag_gemm = runpy.run_path(str(root / "testing/ascend/fixtures/distributed/ag_gemm_frontend.py"))["ag_gemm_two_rank"]
     kernel = _lower(ag_gemm, auto=auto)["ag_gemm_two_rank_kernel"]
     calls = _calls(kernel.body)
     seq = []

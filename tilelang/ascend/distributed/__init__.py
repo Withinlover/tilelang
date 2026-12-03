@@ -13,7 +13,7 @@ from threading import RLock
 from collections.abc import Callable
 
 from ._hccl import ROOT_INFO_BYTES, Hccl
-from ._jetty import InitConfig, JettyKernel, JettyWindow, JettyWork, _JettyWorld
+from ._jetty import InitConfig, JettyKernel, JettyWindow, JettyWork, _JettyWorld, compile_jetty, jetty_root_info
 from ._mesh import Mesh as MeshContext
 from ._mesh import MeshBuffer, MeshWork, compile_mesh, finalize_mesh, init_mesh as _init_mesh, load_mesh, require_no_standalone_mesh
 
@@ -30,6 +30,8 @@ __all__ = [
     "wait",
     "init_mesh",
     "compile_mesh",
+    "compile_jetty",
+    "jetty_root_info",
     "load_mesh",
     "alloc_local",
     "launch",
@@ -93,7 +95,9 @@ def configure_hccl(*, rank, world_size, tensor_from_address=None, root_info=None
             raise ValueError(f"Expected {ROOT_INFO_BYTES} HcclRootInfo bytes")
         if communicator is not None and (type(communicator) is not int or communicator <= 0):
             raise ValueError("Expected a non-null HcclComm address")
-        if (tensor_from_address is not None and not callable(tensor_from_address)) or (current_stream is not None and not callable(current_stream)):
+        if (tensor_from_address is not None and not callable(tensor_from_address)) or (
+            current_stream is not None and not callable(current_stream)
+        ):
             raise TypeError("Launcher stream provider and tensor importer must be callable")
         _launch = _Launch(rank, world_size, root_info, communicator, tensor_from_address, current_stream)
 
@@ -113,7 +117,7 @@ def _stream_on_device(stream, device):
 
 
 def init_mesh(devices, mesh_shape, *, library=None):
-    """Initialize the opt-in standalone CANN 9.1 UB_MEM backend."""
+    """Initialize a standalone UB_MEM mesh on the selected CANN runtime."""
     with _lock:
         if _world is not None:
             raise RuntimeError("Finalize the active legacy world before initializing a standalone mesh")

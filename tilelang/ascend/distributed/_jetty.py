@@ -9,6 +9,9 @@ from hashlib import sha256
 from math import prod
 from pathlib import Path
 
+from ._hccl import ROOT_INFO_BYTES
+from ._host_library import host_library_path
+
 _P, _U, _I, _S = C.c_void_p, C.c_uint64, C.c_int, C.c_size_t
 _ALIGNMENT = 64
 _MAX_PARAMS = 16
@@ -28,8 +31,8 @@ class InitConfig:
         key = (self.transport, self.channel_init, self.queue_policy)
         if key != ("ubc_ctp", "hccl_comm", "per_peer"):
             raise NotImplementedError(f"Unsupported explicit Host configuration: {key!r}")
-        if not self.library or not callable(self.rendezvous):
-            raise ValueError("The CTP spike requires a Host adapter library and a two-rank allgather callback")
+        if not callable(self.rendezvous):
+            raise ValueError("The CTP spike requires a two-rank allgather callback")
         if type(self.workspace_bytes) is not int or not 0 < self.workspace_bytes < 2**63 or self.workspace_bytes % _ALIGNMENT:
             raise ValueError("workspace_bytes must be a positive multiple of 64")
         if type(self.timeout_ms) is not int or not 0 < self.timeout_ms <= 2**31 - 1:
@@ -38,9 +41,9 @@ class InitConfig:
 
 @dataclass(frozen=True)
 class JettyKernel:
-    """Trusted one-AIV AIBIN and exact ordered window specifications (shape, dtype)."""
+    """Trusted one-AIV device image or path, and ordered window specifications."""
 
-    path: str | Path
+    path: str | Path | bytes
     windows: tuple
     symbol: str = "jetty_protocol_kernel"
 
@@ -70,7 +73,7 @@ class JettyWork:
 
 class _Native:
     def __init__(self, path):
-        self.lib = C.CDLL(str(Path(path).resolve(strict=True)))
+        self.lib = C.CDLL(host_library_path(path, jetty=True))
         for name, types in {
             "open": (_I, _P, _S, _S, C.POINTER(_P)),
             "sync": (_P, _I),
@@ -88,6 +91,49 @@ class _Native:
     def check(status, phase):
         if status:
             raise RuntimeError(f"Jetty Host {phase} failed (native status {status})")
+
+
+def jetty_root_info(*, library=None):
+    """Create root info after the caller has selected and initialized a device."""
+    lib = C.CDLL(host_library_path(library, jetty=True))
+    fn = lib.tl_jetty_root
+    fn.argtypes = (_P, _S)
+    fn.restype = _I
+    root = C.create_string_buffer(ROOT_INFO_BYTES)
+    _Native.check(fn(root, len(root)), "root info")
+    return root.raw
+
+
+def compile_jetty(func, *, experimental=False):
+    """Compile a static two-rank Jetty kernel and derive its device window ABI."""
+    from .codegen import compile_device, export_source
+
+    artifact = export_source(func, backend="jetty")
+    specs = {}
+    for param in func.params:
+        buf = func.buffer_map.get(param)
+        if buf is None:
+            raise ValueError("Jetty examples require static buffer parameters")
+        try:
+            shape = tuple(int(d) for d in buf.shape)
+            strides = tuple(int(d) for d in buf.strides)
+            offset = int(buf.elem_offset)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Jetty requires static shapes and strides") from exc
+        dtype = str(buf.dtype)
+        if (
+            not shape
+            or min(shape) < 1
+            or dtype not in {"int32", "float32", "uint64"}
+            or offset
+            or (strides and strides != tuple(prod(shape[i + 1 :]) for i in range(len(shape))))
+        ):
+            raise ValueError("Jetty requires compact, zero-offset int32/float32/uint64 buffers")
+        specs[buf.name] = (shape, dtype)
+    if len(specs) != len(func.params) or set(specs) != set(artifact.device_params):
+        raise ValueError("Jetty cannot map the original buffers to the device ABI")
+    image = bytes(compile_device(artifact, experimental_jetty=experimental))
+    return JettyKernel(image, tuple(specs[k] for k in artifact.device_params), artifact.symbol)
 
 
 class _JettyWorld:
@@ -216,7 +262,7 @@ class _JettyWorld:
             nonlocal candidate, elf
             layout = self._validate_launch(kernel, args, launch_error)
             if self.kernel is None:
-                elf = Path(kernel.path).read_bytes()
+                elf = kernel.path if isinstance(kernel.path, bytes) else Path(kernel.path).read_bytes()
                 image = sha256(elf).hexdigest()
             else:
                 image = self.kernel_image

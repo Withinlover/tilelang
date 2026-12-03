@@ -173,3 +173,15 @@ def test_local_failure_blocks_both_ranks_before_binary_load(monkeypatch, tmp_pat
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert list(pool.map(run, (0, 1))) == [None, None]
     assert [n.calls for n in natives] == [["open", "close"], ["open", "close"]]
+
+
+def test_default_adapter_and_in_memory_launch(configure):
+    ctx = dist.init(config=dist.InitConfig("ubc_ctp", "hccl_comm", "per_peer", rendezvous=lambda tag, value: (value, value)))
+    assert ctx.config.library is None
+    buf = dist.alloc_window((16,), "int32", ctx=ctx)
+    kernel = dist.JettyKernel(b"image", (((16,), "int32"),))
+    try:
+        dist.wait(dist.launch(kernel, buf, ctx=ctx))
+    finally:
+        dist.finalize(ctx=ctx)
+    assert configure.calls == ["open", "load", "launch", "sync", "close"]

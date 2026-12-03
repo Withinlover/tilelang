@@ -1,12 +1,6 @@
 """Single-node 4-rank × 32-block Get/Wait AllGather + GEMM (CANN 9.1)."""
 
-import argparse
-import json
-from dataclasses import asdict
-from pathlib import Path
-
 from tilelang.ascend import language as T
-from tilelang.ascend.distributed.codegen import compile_device, export_source
 
 RANKS = 4
 BLOCKS = 32
@@ -80,29 +74,3 @@ def mesh_copy(A: T.Tensor((BLOCKS, 8), "int32"), Out: T.Tensor((BLOCKS, 8), "int
     with T.Kernel(mesh=(2, 2), blocks=BLOCKS) as (group, dev, bx):
         peer = (dev * 2 + group + 2) % RANKS
         T.wait(T.get(T.remote(A[bx : bx + 1, :], peer=peer), Out[bx : bx + 1, :]))
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--compile", action="store_true")
-    args = parser.parse_args()
-    args.output.mkdir(parents=True, exist_ok=True)
-    cases = (
-        (mesh_copy, ("A", "Out"), (2, 2), BLOCKS),
-        *((make_ag_gemm_mesh(blocks=b), ("A", "Inbox", "Out", "W"), (RANKS,), b) for b in (BLOCKS, 28)),
-    )
-    for func, params, shape, blocks in cases:
-        artifact = export_source(func, backend="aiv_ub_mem_mesh")
-        if (artifact.device_params, artifact.blocks, artifact.mesh_shape) != (params, blocks, shape):
-            raise RuntimeError(f"Runner ABI does not match {artifact.symbol}")
-        metadata = asdict(artifact)
-        stem = args.output / artifact.symbol
-        stem.with_suffix(".asc").write_text(metadata.pop("source"))
-        stem.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
-        if args.compile:
-            compile_device(artifact, path_target=stem.with_suffix(".aibin"))
-
-
-if __name__ == "__main__":
-    main()

@@ -1,10 +1,6 @@
 """Two-rank MoE dispatch/combine spike using only the public Ascend communication primitives."""
 
-import argparse
-from pathlib import Path
-
 from tilelang.ascend import language as T
-from tilelang.ascend.distributed.codegen import compile_device, export_source
 
 
 @T.prim_func
@@ -141,20 +137,3 @@ def jetty_protocol(
             T.wait(ack)
             T.wait_signal(Flag[128], epoch)
             Out[7, 0] = 10 * step + 5
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--compile", action="store_true")
-    args = parser.parse_args()
-    art = export_source(jetty_protocol, backend="jetty")
-    assert art.device_params == ("Flag", "Inbox", "Out", "Pull", "Src")
-    args.output.mkdir(parents=True, exist_ok=True)
-    (args.output / "jetty_protocol.asc").write_text(art.source)
-    if args.compile:
-        compile_device(art, path_target=args.output / "jetty_protocol.aibin", experimental_jetty=True)
-
-
-if __name__ == "__main__":
-    main()
