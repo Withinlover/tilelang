@@ -70,8 +70,29 @@ compile from Python to an in-memory device image, run, check results and
 release their communication resources. No per-case native build, path to a
 shared library, or pre-generated device image is required.
 
-The CANN 9.2.1 installation used for the 950DT UB_MEM tests does not include
-the Jetty device headers, so Jetty cannot be built there as-is.
+Some CANN 9.2.1 installations omit the Jetty device headers. If so, set
+`TILELANG_ASCEND_JETTY_INCLUDE` to the AICore include root of a matching
+asc-comm development tree (the directory containing `jetty/hcomm_jetty.h`).
+Keep its relative implementation headers in their original layout. This only
+selects device headers; TileLang still uses the installed CANN compiler and
+Host runtime. Do not copy just the public header or mix in the newer WorkQueue
+headers. See the [legacy SIMD Jetty sample](https://github.com/hicann/asc-comm/blob/85ab0028713010cbb0c46bb7e2b1fbb489892464/examples/aicore/jetty/01_hcomm_jetty_write/README_en.md)
+for the versioned vendor API. The legacy SIMD sample documents formal CANN
+9.2.0 and later (not 9.2.0 beta); the three TileLang examples were verified
+on 950DT with CANN 9.2.1, not on 9.2.0.
+
+For a project-local checkout of that pinned asc-comm source, stage its
+existing implementation tree at the include layout expected by the headers:
+
+```bash
+mkdir -p "$ASC_COMM_ROOT/impl/comm_api"
+ln -s ../../src/aicore "$ASC_COMM_ROOT/impl/comm_api/aicore"
+export TILELANG_ASCEND_JETTY_INCLUDE="$ASC_COMM_ROOT/include/aicore"
+```
+
+If the development tree already has the installed include layout, skip the
+symlink and set the variable directly to its AICore include root. The Python
+commands above are unchanged.
 
 ## Compiler regression tests
 
