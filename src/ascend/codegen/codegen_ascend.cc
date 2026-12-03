@@ -748,6 +748,8 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
 
   if (has_distributed_p0_) {
     const bool jetty = f->HasNonzeroAttr("tl.distributed.jetty");
+    const auto mc2 = f->GetAttr<ffi::String>("tl.distributed.mc2");
+    ICHECK(!mc2 || kernel_mode_ == AscendKernelMode::kVector) << "MC2 pilot requires one AIV";
     ICHECK(!jetty || kernel_mode_ == AscendKernelMode::kVector)
         << "Jetty P0 currently supports a single AIV, not mixed kernels";
     ICHECK(enable_distributed_p0_)
@@ -778,7 +780,12 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     name_supply_->ReserveName("tl_p0_context");
     for (size_t i = 0; i < f->params.size(); ++i)
       p0_param_index_[f->params[i].get()] = i;
-    if (jetty) {
+    if (mc2) {
+      ICHECK(mc2.value() == "aicpu_ts" || mc2.value() == "ccu");
+      if (mc2.value() == "ccu")
+        preamble_stream_ << "#define TL_MC2_CCU 1\n";
+      preamble_stream_ << "#include <tl_templates/ascend/distributed_mc2.h>\n";
+    } else if (jetty) {
       preamble_stream_ << "#include <tl_templates/ascend/distributed_jetty.h>\n";
     } else {
       preamble_stream_ << "#include <tl_templates/ascend/distributed_p0.h>\n";
@@ -1978,7 +1985,25 @@ bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
     os << ")";
     return true;
   }
-  const char *method = name == "jetty_read"     ? "EnqueueRead"
+  if (name == "mc2_all_gather") {
+    ICHECK_EQ(op->args.size(), 2U);
+    const auto *region = op->args[0].as<CallNode>();
+    ICHECK(region && DistributedP0Op(region) == "region");
+    const auto *base = region->args[0].as<VarNode>();
+    ICHECK(base);
+    const auto *ptr = base->type_annotation.as<PointerTypeNode>();
+    ICHECK(ptr);
+    const auto *element = ptr->element_type.as<PrimTypeNode>();
+    ICHECK(element && (element->dtype == DataType::Int(32) ||
+                       element->dtype == DataType::Float(32)));
+    os << "tl_p0_context.AllGather(" << PrintExpr(op->args[0]) << ", "
+       << PrintExpr(op->args[1]) << ", AscendC::HCCL_DATA_TYPE_"
+       << (element->dtype.is_float() ? "FP32" : "INT32") << ")";
+    return true;
+  }
+  const char *method = name == "mc2_commit" ? "Commit"
+                       : name == "mc2_wait" ? "Wait"
+                       : name == "jetty_read"     ? "EnqueueRead"
                        : name == "jetty_write"  ? "EnqueueWrite"
                        : name == "jetty_commit" ? "Publish"
                        : name == "jetty_commit_batch" ? "PublishBatch"
@@ -1986,6 +2011,8 @@ bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
                        : name == "jetty_wait"   ? "WaitCompletion"
                        : name == "jetty_signal" ? "EnqueueSignal"
                        : name == "jetty_poll"   ? "PollGeneration"
+                       : name == "jetty_read_signal" ? "ReadSignal"
+                       : name == "jetty_quiet" ? "Quiet"
                        : name == "jetty_acquire" ? "Acquire"
                        : name == "put"          ? "Put"
                        : name == "get"        ? "Get"

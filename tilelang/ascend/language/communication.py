@@ -10,7 +10,7 @@ from .distributed import get, put, rank, remote, signal, wait_signal, world_size
 
 __all__ = (
     "rank", "world_size", "remote", "get", "put", "wait", "signal",
-    "wait_signal", "channel", "read", "write", "release", "notify",
+    "wait_signal", "read_signal", "quiet", "channel", "read", "write", "release", "notify",
     "poll", "acquire", "queue", "enqueue_read", "enqueue_write", "enqueue_signal", "commit",
 )
 
@@ -135,3 +135,18 @@ def release(*, after):
 
 poll = _impl.hcomm.poll
 acquire = _impl.hcomm.acquire
+
+
+def read_signal(flag):
+    """Sample a uint64 signal once, without making payload visible."""
+    slot = _impl._region(flag, signal=True)
+    return _impl._call("hcomm_read_signal", "uint64", _impl.to_tile_region(slot, "r"))
+
+
+def quiet(*, peer=None):
+    """Drain already-published work on the current submitter's queue."""
+    if peer is None:
+        peer = tirx.const(-1, "int32")
+    else:
+        peer = _impl._integer(peer, "int32", "peer", 0, 2**31 - 1)
+    _T.evaluate(_impl._call("hcomm_quiet", "void", peer))

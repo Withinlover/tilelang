@@ -123,3 +123,18 @@ def test_v2_ep2_litmus_reuses_existing_host_abi():
     assert art.source.count(".PublishBatch(") == 2
     assert art.source.count(".WaitCompletion(") == 1
     assert art.source.count(".WaitTransport(") == 4
+
+
+def test_signal_sample_and_quiet_do_not_acquire_payload():
+    @T.prim_func
+    def observe(flag: T.Tensor((1,), "uint64"), out: T.Tensor((1,), "uint64")):
+        with T.Kernel(1):
+            T.quiet()
+            out[0] = T.read_signal(flag[0])
+
+    src = export_source(observe, backend="jetty").source
+    assert ".Quiet(-1)" in src
+    assert src.count(".ReadSignal(") == 1
+    assert ".Acquire(" not in src
+    assert ".PollGeneration(" not in src
+    assert ".Publish(" not in src

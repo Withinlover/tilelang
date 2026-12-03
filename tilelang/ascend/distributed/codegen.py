@@ -7,6 +7,7 @@ from pathlib import Path
 import tvm
 from tvm import tirx
 
+from tilelang.ascend.transform.distributed_mc2 import verify_mc2_protocol
 from tilelang.ascend.transform.distributed_p0 import has_distributed_calls
 from tilelang.ascend.transform.distributed_jetty import lower_distributed_hcomm_to_jetty, lower_distributed_to_hcomm
 from tilelang.backend.module import create_backend_context
@@ -42,10 +43,11 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
     ub_mem = backend in {"aiv_ub_mem", "aiv_ub_mem_mesh"}
     mesh = backend == "aiv_ub_mem_mesh"
     jetty = backend == "jetty"
-    if not ub_mem and not jetty and backend != "ain":
+    mc2 = {"mc2_aicpu_ts": "aicpu_ts", "mc2_ccu": "ccu"}.get(backend)
+    if not ub_mem and not jetty and not mc2 and backend != "ain":
         raise ValueError(f"Unknown P0 backend: {backend}")
-    if jetty and allow_relaxed_polling:
-        raise ValueError("Jetty cannot silently fall back to RELAX polling")
+    if (jetty or mc2) and allow_relaxed_polling:
+        raise ValueError("Jetty and MC2 cannot silently fall back to RELAX polling")
     if ub_mem and allow_relaxed_polling:
         raise ValueError("CANN 9.1 AIV UB_MEM P0 is Pull-only")
     shape = tuple(int(v) for v in (func.attrs.get("tl.distributed.mesh_shape", ()) if func.attrs else ()))
@@ -72,6 +74,12 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
             name = node.op.name
             if name.startswith("tl.distributed.") and name.split(".")[-1] not in {"rank", "world_size", "region", "remote", "get", "wait"}:
                 unsupported.add(name)
+            if name.startswith("tl.distributed.mc2_") and not mc2:
+                raise ValueError("MC2 operations require an explicit MC2 backend")
+            if mc2 and name.startswith("tl.distributed.") and not (
+                name.startswith("tl.distributed.mc2_") or name == "tl.distributed.region"
+            ):
+                raise ValueError("MC2 pilot cannot mix AIV communication and MC2 tasks")
             if not jetty and name.startswith("tl.distributed.jetty_"):
                 raise ValueError("Explicit Jetty schedules require backend='jetty'")
             if not jetty and name.startswith("tl.distributed.hcomm_"):
@@ -91,6 +99,10 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
                         break
 
         tirx.stmt_functor.post_order_visit(kernel.body, visit)
+        if mc2:
+            verify_mc2_protocol(kernel.body)
+            [(gvar, _)] = device.functions.items()
+            device = tvm.IRModule({gvar: kernel.with_attr("tl.distributed.mc2", mc2)})
         if ub_mem and unsupported:
             raise ValueError(f"CANN 9.1 AIV UB_MEM P0 is Pull-only; unsupported: {sorted(unsupported)}")
         blocks = 1
@@ -155,6 +167,9 @@ def compile_device(artifact: P0Source, *, path_target=None, jetty_include=None, 
         jetty_include = Path(jetty_include) if jetty_include is not None else ain
         if not (jetty_include / "jetty" / "hcomm_jetty.h").is_file():
             raise RuntimeError("Jetty requires matching asc-comm Jetty device headers; none in this SDK")
+    elif artifact.backend in {"mc2_aicpu_ts", "mc2_ccu"}:
+        if not (headers / "adv_api" / "hccl" / "hccl.h").is_file():
+            raise RuntimeError("MC2 requires the selected CANN SDK Hccl device API")
     elif artifact.backend == "ain":
         if not home or not (version == "9.2.0" or version.startswith("9.2.0.")) or not (ain / "ain" / "ain.h").is_file():
             raise RuntimeError("Distributed P0 requires installed CANN 9.2.0 and its matching AIN device headers")
@@ -165,7 +180,7 @@ def compile_device(artifact: P0Source, *, path_target=None, jetty_include=None, 
     # a sibling tool directory. Match their explicit SDK entry point.
     sdk_compiler = sdk / "bin" / "bisheng"
     if not compiler.is_relative_to(sdk.resolve()) and not (
-        artifact.backend == "jetty" and sdk_compiler.is_file() and compiler == sdk_compiler.resolve()
+        artifact.backend in {"jetty", "mc2_aicpu_ts", "mc2_ccu"} and sdk_compiler.is_file() and compiler == sdk_compiler.resolve()
     ):
         raise RuntimeError(f"Bisheng {compiler} does not belong to the selected CANN SDK {sdk}")
     includes = [
@@ -185,6 +200,11 @@ def compile_device(artifact: P0Source, *, path_target=None, jetty_include=None, 
     options = [f"-I{path}" for path in includes]
     if artifact.backend == "jetty":
         options.insert(0, f"-I{jetty_include}")
+    if artifact.backend in {"mc2_aicpu_ts", "mc2_ccu"}:
+        # The SDK reads the scalar tiling buffer through its internal types.
+        # 9.3.T1 otherwise folds the CCU AllGather path into a loop in -O2.
+        options.append("-fno-strict-aliasing")
+    if artifact.backend in {"jetty", "mc2_aicpu_ts", "mc2_ccu"}:
         if version.startswith("9.3."):
             # Bisheng 15 advertises concepts but rejects libstdc++ 13's
             # constrained std::pair assignment in CCE device compilation.

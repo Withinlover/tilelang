@@ -58,6 +58,8 @@ def prepare_distributed_p0(func, _mod, _ctx):
             "wait_until",
             "wait_signal",
             "hcomm_poll",
+            "hcomm_read_signal",
+            "jetty_read_signal",
             "hcomm_acquire",
             "jetty_poll",
             "jetty_acquire",

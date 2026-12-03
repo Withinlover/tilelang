@@ -34,11 +34,12 @@ _HCOMM_EFFECTS = {
     "hcomm_wait_transport": "jetty_wait_transport",
     "hcomm_release": "jetty_release",
     "hcomm_poll": "jetty_poll",
+    "hcomm_quiet": "jetty_quiet",
     "hcomm_acquire": "jetty_acquire",
 }
 _STAGED = set(_HCOMM_SUBMIT.values())
 _EXPLICIT_JETTY = _STAGED | {"jetty_commit_batch", "jetty_wait_transport", "jetty_release", "jetty_poll", "jetty_acquire"}
-_TARGET_JETTY = _EXPLICIT_JETTY | {"jetty_commit", "jetty_wait"}
+_TARGET_JETTY = _EXPLICIT_JETTY | {"jetty_commit", "jetty_wait", "jetty_quiet", "jetty_read_signal"}
 
 
 def _verify_stage(body, allowed, stage):
@@ -78,7 +79,7 @@ def lower_distributed_to_hcomm(func, _mod, _ctx):
         return None
 
     body = tirx.stmt_functor.ir_transform(func.body, None, rewrite, ["tirx.Bind", "tirx.Evaluate"])
-    _verify_stage(body, _DESCRIPTORS | _HCOMM_SUBMIT.keys() | _HCOMM_EFFECTS.keys() | _EXPLICIT_JETTY, "Hcomm TIR")
+    _verify_stage(body, _DESCRIPTORS | _HCOMM_SUBMIT.keys() | _HCOMM_EFFECTS.keys() | _EXPLICIT_JETTY | {"hcomm_read_signal"}, "Hcomm TIR")
     return func.with_body(body)
 
 
@@ -148,6 +149,11 @@ def lower_distributed_hcomm_to_jetty(func, _mod, _ctx):
                 return tirx.Evaluate(_rewrite_call(node.value, op), node.value.span)
         return None
 
-    body = tirx.stmt_functor.ir_transform(func.body, None, rewrite, ["tirx.Bind", "tirx.Evaluate"])
+    def lower_expr(node):
+        if _name(node) == "hcomm_read_signal":
+            return _rewrite_call(node, "jetty_read_signal")
+        return rewrite(node)
+
+    body = tirx.stmt_functor.ir_transform(func.body, None, lower_expr, ["tirx.Bind", "tirx.Evaluate", "tirx.Call"])
     _verify_stage(body, _DESCRIPTORS | _TARGET_JETTY, "Jetty target TIR")
     return func.with_body(body).with_attr("tl.distributed.jetty", True)

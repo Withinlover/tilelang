@@ -121,11 +121,21 @@ public:
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
   }
 
-  __aicore__ void PollGeneration(Region slot, uint64_t generation) const {
-    Require(slot.width == 8 && slot.count == 1 && generation != 0);
+  __aicore__ uint64_t ReadSignal(Region slot) const {
+    Require(slot.width == 8 && slot.count == 1);
     auto addr = reinterpret_cast<__gm__ uint64_t *>(Address(slot, false));
+    return ::tl::read_gm_bypass_dcache(addr);
+  }
+
+  __aicore__ void Quiet(int32_t peer) {
+    Require(peer == -1 || peer == 1 - Rank());
+    DrainThrough(published_);
+  }
+
+  __aicore__ void PollGeneration(Region slot, uint64_t generation) const {
+    Require(generation != 0);
     int64_t start = asc_get_system_cycle();
-    while (::tl::read_gm_bypass_dcache(addr) != generation)
+    while (ReadSignal(slot) != generation)
       Require(asc_get_system_cycle() - start <= kTimeout);
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
   }

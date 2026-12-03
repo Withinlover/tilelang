@@ -43,6 +43,8 @@ TL_DIST_OP("hcomm_wait_transport", 1, kOpaque);
 TL_DIST_OP("hcomm_release", -1, kOpaque);
 TL_DIST_OP("hcomm_notify", 2, kOpaque);
 TL_DIST_OP("hcomm_poll", 2, kOpaque);
+TL_DIST_OP("hcomm_read_signal", 1, kOpaque);
+TL_DIST_OP("hcomm_quiet", 1, kOpaque);
 TL_DIST_OP("hcomm_acquire", 1, kOpaque);
 // Stage 3: target commands. Enqueue / doorbell / CQ waits remain distinct.
 TL_DIST_OP("jetty_read", 2, kOpaque);
@@ -54,7 +56,14 @@ TL_DIST_OP("jetty_wait_transport", 1, kOpaque);
 TL_DIST_OP("jetty_release", -1, kOpaque);
 TL_DIST_OP("jetty_signal", 2, kOpaque);
 TL_DIST_OP("jetty_poll", 2, kOpaque);
+TL_DIST_OP("jetty_read_signal", 1, kOpaque);
+TL_DIST_OP("jetty_quiet", 1, kOpaque);
 TL_DIST_OP("jetty_acquire", 1, kOpaque);
+
+// MC2 server-side task handles are separate from peer/Jetty Work.
+TL_DIST_OP("mc2_all_gather", 2, kOpaque);
+TL_DIST_OP("mc2_commit", 1, kOpaque);
+TL_DIST_OP("mc2_wait", 1, kOpaque);
 
 #undef TL_DIST_OP
 } // namespace tl
