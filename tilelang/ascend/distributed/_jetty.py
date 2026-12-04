@@ -302,6 +302,7 @@ class _JettyWorld:
         """Prebind a Jetty kernel and a trusted pointer-only local epilogue once."""
         error, signature, images = None, None, None
         try:
+            windows, local = tuple(windows), tuple(local)
             shape = self._validate_launch(jetty, windows)
             if self.kernel is not None or type(blocks) is not int or not 1 <= blocks <= 64:
                 raise ValueError("Pair preparation requires a fresh CTP context and 1 to 64 blocks")
@@ -348,17 +349,21 @@ class _JettyWorld:
         self.bound_pair = True
 
         def submit():
-            self.require(idle=True)
-            for window in (*windows, *local):
-                self.owns(window)
-            # Ready input data on both ranks before calling the prepared operation.
-            try:
-                self.native.check(fire(self.handle), "launch pair")
-            except Exception:
-                self.failed = True
-                raise
-            self.work = JettyWork(self)
-            return self.work
+            from . import _lock
+
+            with _lock:
+                self.require(idle=True)
+                for window in (*windows, *local):
+                    self.owns(window)
+                # Ready input data on both ranks before calling the prepared operation.
+                # The first launch may succeed even if the second returns an error.
+                self.work = JettyWork(self)
+                try:
+                    self.native.check(fire(self.handle), "launch pair")
+                except Exception:
+                    self.failed = True
+                    raise
+                return self.work
 
         return submit
 
@@ -381,7 +386,12 @@ class _JettyWorld:
         if self.closed:
             return
         if self.work is not None:
-            self.wait(self.work)
+            # A partial submit poisons further operations, but its stream still
+            # owns live binaries and windows until drained. If drain fails, do
+            # not unload or release any resources here.
+            self.native.check(self.native.sync(self.handle, self.config.timeout_ms), "drain before close")
+            self.work.done = True
+            self.work = None
         self.agree("close", None)
         self.native.check(self.native.close(self.handle), "close")
         self.handle = _P()
