@@ -248,6 +248,8 @@ class _JettyWorld:
         actual = tuple((win.shape, win.dtype) for win in args)
         if actual != kernel.windows:
             raise ValueError("CTP window shapes, dtypes or order don't match the kernel ABI")
+        if getattr(self, "bound_pair", False):
+            raise ValueError("This context has a prepared kernel pair")
         if self.kernel is not None and self.kernel != kernel:
             raise ValueError("This CTP spike reuses only one loaded binary per context")
         return tuple((win.offset, win.shape, win.dtype) for win in args)
@@ -295,6 +297,70 @@ class _JettyWorld:
         self.native.check(self.native.launch(self.handle, offsets, sizes, len(args)), "launch")
         self.work = JettyWork(self)
         return self.work
+
+    def prepare_pair(self, jetty, windows, epilogue, local, *, blocks):
+        """Prebind a Jetty kernel and a trusted pointer-only local epilogue once."""
+        error, signature, images = None, None, None
+        try:
+            shape = self._validate_launch(jetty, windows)
+            if self.kernel is not None or type(blocks) is not int or not 1 <= blocks <= 64:
+                raise ValueError("Pair preparation requires a fresh CTP context and 1 to 64 blocks")
+            if not isinstance(epilogue, JettyKernel) or not 0 < len(local) <= _MAX_PARAMS:
+                raise ValueError("Expected a local image and 1 to 16 bound windows")
+            for window in local:
+                self.owns(window)
+            if tuple((w.shape, w.dtype) for w in local) != epilogue.windows:
+                raise ValueError("Local epilogue window ABI mismatch")
+            images = tuple(k.path if isinstance(k.path, bytes) else Path(k.path).read_bytes() for k in (jetty, epilogue))
+            signature = (tuple((sha256(i).hexdigest(), k.symbol) for i, k in zip(images, (jetty, epilogue))),
+                         shape, tuple((w.offset, w.shape, w.dtype) for w in local), blocks)
+            ptr = C.POINTER(_U)
+            bind = self.native.lib.tl_jetty_bind_pair
+            bind.argtypes = (_P, ptr, ptr, _S, _P, _S, C.c_char_p, C.c_uint32, ptr, ptr, _S)
+            bind.restype = _I
+            fire = self.native.lib.tl_jetty_launch_pair
+            fire.argtypes, fire.restype = (_P,), _I
+        except Exception as exc:
+            error = str(exc)
+        self.agree("pair-preflight", error)
+        if error is not None:
+            raise ValueError(error)
+        self.agree("pair-layout", signature)
+
+        def vectors(ws):
+            return (_U * len(ws))(*(w.offset for w in ws)), (_U * len(ws))(*(w.nbytes for w in ws)), len(ws)
+
+        def load():
+            self.native.check(self.native.load(self.handle, images[0], len(images[0]), jetty.symbol.encode()), "load binary")
+            self.native.check(bind(self.handle, *vectors(windows), images[1], len(images[1]),
+                                   epilogue.symbol.encode(), blocks, *vectors(local)), "bind pair")
+
+        try:
+            error = self.capture(load)
+            self.agree("pair-loaded", error)
+            if error is not None:
+                raise RuntimeError(error)
+        except Exception:
+            self.failed = True
+            raise
+        self.kernel = jetty
+        self.kernel_image = signature[0][0][0]
+        self.bound_pair = True
+
+        def submit():
+            self.require(idle=True)
+            for window in (*windows, *local):
+                self.owns(window)
+            # Ready input data on both ranks before calling the prepared operation.
+            try:
+                self.native.check(fire(self.handle), "launch pair")
+            except Exception:
+                self.failed = True
+                raise
+            self.work = JettyWork(self)
+            return self.work
+
+        return submit
 
     def wait(self, work):
         self.require()
