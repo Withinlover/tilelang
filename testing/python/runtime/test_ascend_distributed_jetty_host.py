@@ -224,3 +224,25 @@ def test_jetty_pair_keeps_pending_work_after_partial_submit(configure, drain_sta
     if drain_status:
         expected.append("retry-sync")
     assert configure.calls == [*expected, "close"]
+
+
+def test_eight_ranks_use_opt_in_ring_policy(configure):
+    from types import SimpleNamespace
+
+    def open_world(rank, world, root, length, size, out):
+        assert (rank, world) == (7, 8)
+        out._obj.value = 7
+        return configure.record("open-world")
+
+    configure.lib = SimpleNamespace(tl_jetty_open_world=open_world)
+    dist.configure_hccl(rank=7, world_size=8, root_info=bytes(dist.ROOT_INFO_BYTES))
+
+    def gather(tag, value):
+        return (value,) * 8
+
+    with pytest.raises(ValueError, match="requires 2 ranks"):
+        dist.init(config=config(gather))
+    ctx = dist.init(config=dist.InitConfig("ubc_ctp", "hccl_comm", "ring_next", "test.so", gather))
+    assert (ctx.rank, ctx.size) == (7, 8)
+    dist.finalize(ctx=ctx)
+    assert configure.calls == ["open-world", "close"]

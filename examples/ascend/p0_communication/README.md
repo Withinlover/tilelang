@@ -101,7 +101,7 @@ Earlier AOT/legacy control kernels used by compiler regressions live under
 currently has [compiler tests](../../../testing/ascend/target/test_distributed_mc2.py),
 not a runnable collective Host example.
 
-### Fixed-route BF16 Combine on two Ascend 950 cards
+### DeepEP-style fixed-route BF16 Combine (EP2 and EP8)
 
 Build TileLang once with the distributed Host adapter
 (`-DTILELANG_ASCEND_DISTRIBUTED_HOST=ON`) and use matching CANN/Jetty headers.
@@ -111,6 +111,9 @@ If the installed SDK does not include the Jetty device headers, set
 ```bash
 HCCL_NPU_SOCKET_PORT_RANGE=auto python examples/ascend/p0_communication/jetty_bf16_combine.py \
   --devices 2 3 --rounds 30
+
+HCCL_NPU_SOCKET_PORT_RANGE=auto python examples/ascend/p0_communication/jetty_bf16_combine.py \
+  --devices 0 1 2 3 4 5 6 7 --rounds 8
 ```
 
 The Python example compiles a one-AIV Jetty exchange and an eight-AIV SIMD
@@ -119,6 +122,12 @@ one stream. Each rank validates the actual receives and BF16 outputs against
 an independent CPU reference. Use `--acquire` for the conservative full-window
 visibility control. The default DMA path is specific to this tested combination
 of hardware, stream ordering and GM-to-UB consumption.
+
+EP2 exchanges with the other rank. EP8 uses one communicator and one directed
+ring: rank r writes to rank (r+1)%8 and receives from rank (r-1)%8. The
+ordered device IDs define the ring; every neighboring pair needs a UBC_CTP
+link in both directions. All eight ranks participate in every round. It is
+not four separate EP2 groups and does not model all-to-all expert routing.
 
 This is Combine only, with 128 tokens/rank, hidden size 7168, one local plus
 one remote expert result per token, and a compact fixed layout. It does not

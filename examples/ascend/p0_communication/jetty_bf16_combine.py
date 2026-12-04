@@ -1,4 +1,4 @@
-"""Two-card fixed-route BF16 Combine using Jetty + a TileLang SIMD epilogue.
+"""Two- or eight-card fixed-route BF16 Combine using Jetty + a TileLang SIMD epilogue.
 
 This is not a drop-in DeepEP replacement. Each token has one local and one
 remote expert result with a compact layout. No Dispatch or expert GEMM here.
@@ -48,12 +48,12 @@ PACKED = (N // 2,)
 SIGNAL = (64,)
 
 
-def transfer(acquire):
+def transfer(acquire, world):
     @T.prim_func
     def exchange(Flag: T.Tensor(SIGNAL, "uint64"), Recv: T.Tensor(PACKED, "int32"),
                  Send: T.Tensor(PACKED, "int32")):
         with T.Kernel(1):
-            peer = 1 - T.rank()
+            peer = (T.rank() + 1) % world
             epoch = Flag[32]
             q = T.queue(0, owner=0)
             ch = T.channel(peer, queue=q)
@@ -70,8 +70,8 @@ def transfer(acquire):
     return exchange
 
 
-def compile_kernels(acquire):
-    exchange = dist.compile_jetty(transfer(acquire), experimental=True)
+def compile_kernels(acquire, world):
+    exchange = dist.compile_jetty(transfer(acquire, world), experimental=True)
     assert exchange.windows == ((SIGNAL, "uint64"), (PACKED, "int32"), (PACKED, "int32"))
     # Compile the ordinary local kernel. No custom device helper or per-op Host library.
     module = tilelang.lower(reduce_dsl, target="ascend")
@@ -101,7 +101,11 @@ def sum_bf16(a, b):
     return ((f + 32767 + ((f >> 16) & 1)) >> 16).astype(np.uint16)
 
 
-def rank_main(rank, device, pipe, kernels, rounds):
+def rank_main(rank, devices, values, barrier, kernels, rounds):
+    world = len(devices)
+    device = devices[rank]
+    predecessor = (rank + world - 1) % world
+    successor = (rank + 1) % world
     acl = ctypes.CDLL("libascendcl.so")
     check(acl.aclInit(None), "init")
     selected, ctx = False, None
@@ -109,26 +113,19 @@ def rank_main(rank, device, pipe, kernels, rounds):
         check(acl.aclrtSetDevice(device), "set device")
         selected = True
 
-        def receive(tag):
-            if not pipe.poll(45):
-                raise TimeoutError(f"Peer did not reach {tag}")
-            other_tag, value = pipe.recv()
-            if other_tag != tag:
-                raise RuntimeError(f"Rendezvous mismatch: {tag} != {other_tag}")
-            return value
-
         def agree(tag, local):
-            pipe.send((tag, local))
-            other = receive(tag)
-            return (other, local) if rank else (local, other)
+            values[rank] = (tag, local)
+            barrier.wait(timeout=75)
+            seen = tuple(values)
+            barrier.wait(timeout=75)
+            if any(other_tag != tag for other_tag, _ in seen):
+                raise RuntimeError(f"Rendezvous mismatch at {tag}")
+            return tuple(value for _, value in seen)
 
-        if rank:
-            root = receive("root")
-        else:
-            root = dist.jetty_root_info()
-            pipe.send(("root", root))
-        dist.configure_hccl(rank=rank, world_size=2, root_info=root)
-        cfg = dist.InitConfig("ubc_ctp", "hccl_comm", "per_peer", rendezvous=agree, workspace_bytes=16 << 20)
+        root = agree("root", dist.jetty_root_info() if rank == 0 else None)[0]
+        dist.configure_hccl(rank=rank, world_size=world, root_info=root)
+        policy = "ring_next" if world == 8 else "per_peer"
+        cfg = dist.InitConfig("ubc_ctp", "hccl_comm", policy, rendezvous=agree, workspace_bytes=16 << 20)
         ctx = dist.init(config=cfg)
         flag = dist.alloc_signal(SIGNAL, ctx=ctx)
         recv, send, local, out = [dist.alloc_window(PACKED, "int32", ctx=ctx) for _ in range(4)]
@@ -136,9 +133,9 @@ def rank_main(rank, device, pipe, kernels, rounds):
         elapsed = []
         canary = np.full(N, 0x5A5A, dtype=np.uint16).tobytes()
         for i in range(rounds):
-            own, other = partial(rank, rank, i), partial(rank, 1 - rank, i)
+            own, other = partial(rank, rank, i), partial(rank, predecessor, i)
             local.copy_from(own.tobytes())
-            send.copy_from(partial(1 - rank, rank, i).tobytes())
+            send.copy_from(partial(successor, rank, i).tobytes())
             recv.copy_from(canary)
             out.copy_from(canary)
             flags = np.zeros(SIGNAL, dtype=np.uint64)
@@ -164,46 +161,52 @@ def rank_main(rank, device, pipe, kernels, rounds):
                     check(acl.aclrtResetDevice(device), "reset device")
             finally:
                 check(acl.aclFinalize(), "finalize")
-                pipe.close()
+
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--devices", nargs=2, required=True, type=int)
+    p.add_argument("--devices", nargs="+", required=True, type=int)
     p.add_argument("--rounds", type=int, default=8)
     p.add_argument("--acquire", action="store_true", help="Use the explicit whole-window visibility control")
     args = p.parse_args()
-    if args.rounds < 1 or len(set(args.devices)) != 2:
-        p.error("Specify two distinct devices and a positive round count")
+    world = len(args.devices)
+    if world not in (2, 8) or len(set(args.devices)) != world or args.rounds < 1 or min(args.devices) < 0:
+        p.error("Specify two or eight distinct nonnegative device IDs and a positive round count")
     ctx = mp.get_context("spawn")
-    conn, peer = ctx.Pipe()
-    kernels = compile_kernels(args.acquire)
-    procs = [ctx.Process(target=rank_main, args=(rank, args.devices[rank], c, kernels, args.rounds))
-             for rank, c in enumerate((conn, peer))]
-    try:
-        for proc in procs:
-            proc.start()
-        conn.close()
-        peer.close()
-        deadline = time.monotonic() + 120
-        pending = {proc.sentinel: proc for proc in procs}
-        while pending:
-            ready = wait(list(pending), timeout=max(0, deadline - time.monotonic()))
-            if not ready:
-                raise TimeoutError("Rank watchdog expired")
-            for sentinel in ready:
-                proc = pending.pop(sentinel)
-                proc.join()
-                if proc.exitcode:
-                    raise RuntimeError(f"Rank process failed: {proc.exitcode}")
-    finally:
-        for proc in procs:
-            if proc.is_alive():
-                proc.terminate()
+    kernels = compile_kernels(args.acquire, world)
+    with ctx.Manager() as manager:
+        values = manager.list([(None, None)] * world)
+        barrier = ctx.Barrier(world)
+        procs = [
+            ctx.Process(target=rank_main, args=(rank, args.devices, values, barrier, kernels, args.rounds))
+            for rank in range(world)
+        ]
+        started = []
+        try:
+            for proc in procs:
+                proc.start()
+                started.append(proc)
+            deadline = time.monotonic() + 150
+            pending = {proc.sentinel: proc for proc in started}
+            while pending:
+                ready = wait(list(pending), timeout=max(0, deadline - time.monotonic()))
+                if not ready:
+                    raise TimeoutError("Rank watchdog expired")
+                for sentinel in ready:
+                    proc = pending.pop(sentinel)
+                    proc.join()
+                    if proc.exitcode:
+                        raise RuntimeError(f"Rank process failed: {proc.exitcode}")
+        finally:
+            for proc in started:
+                if proc.is_alive():
+                    proc.terminate()
+            for proc in started:
                 proc.join(2)
-            if proc.is_alive():
-                proc.kill()
-                proc.join()
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join()
 
 
 if __name__ == "__main__":
