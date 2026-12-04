@@ -32,6 +32,13 @@ struct State {
   void *local{}, *remote{}, *table{}, *record{};
   aclrtBinHandle binary{};
   aclrtFuncHandle function{};
+  aclrtBinHandle local_binary{};
+  aclrtFuncHandle local_function{};
+  std::array<uint64_t, kMaxParams + 1> bound_remote{};
+  std::array<uint64_t, kMaxParams> bound_local{};
+  size_t remote_count{}, local_count{};
+  uint32_t local_blocks{};
+
 };
 
 int report(const char* operation, int status) {
@@ -96,6 +103,7 @@ int setup(State& s, const HcclRootInfo& root) {
 }
 
 int release(State& s) {
+  if (s.local_binary) { TRY(aclrtBinaryUnLoad(s.local_binary)); s.local_binary = nullptr; }
   if (s.binary) { TRY(aclrtBinaryUnLoad(s.binary)); s.binary = nullptr; }
   if (s.comm) { TRY(HcclCommDestroy(s.comm)); s.comm = nullptr; }
   if (s.record) { TRY(aclrtFree(s.record)); s.record = nullptr; }
@@ -174,7 +182,7 @@ extern "C" int tl_jetty_load(State* s, const void* bin, size_t size, const char*
 
 extern "C" int tl_jetty_launch(State* s, const uint64_t* offsets, const uint64_t* sizes, size_t count) {
   TRY(check_device(*s));
-  if (!s->function || !count || count > kMaxParams) return -1;
+  if (!s->function || s->remote_count || !count || count > kMaxParams) return -1;
   Launch launch{reinterpret_cast<uint64_t>(s->table), s->rank, 2, {}};
   std::array<uint64_t, kMaxParams + 1> args{};
   for (size_t i = 0; i < count; ++i) {
@@ -188,4 +196,42 @@ extern "C" int tl_jetty_launch(State* s, const uint64_t* offsets, const uint64_t
   return report("aclrtLaunchKernelWithHostArgs",
       aclrtLaunchKernelWithHostArgs(s->function, 1, s->stream, nullptr,
                                   args.data(), (count + 1) * sizeof(uint64_t), nullptr, 0));
+}
+
+// Bind two trusted device binaries to the same registered arena and owned stream.
+extern "C" int tl_jetty_bind_pair(State* s, const uint64_t* offsets, const uint64_t* sizes,
+    size_t count, const void* image, size_t size, const char* symbol, uint32_t blocks,
+    const uint64_t* local_offsets, const uint64_t* local_sizes, size_t count_local) {
+  TRY(check_device(*s));
+  if (!s->function || s->remote_count || s->local_binary || !image || !size || !symbol ||
+      !blocks || blocks > 64 || !count || count > kMaxParams || !count_local ||
+      count_local > kMaxParams || !offsets || !sizes || !local_offsets || !local_sizes) return -1;
+  const auto base = reinterpret_cast<uint64_t>(s->local);
+  Launch launch{reinterpret_cast<uint64_t>(s->table), s->rank, 2, {}};
+  for (size_t i = 0; i < count; ++i) {
+    if (offsets[i] % 64 || !in_range(*s, offsets[i], sizes[i])) return -1;
+    s->bound_remote[i] = base + offsets[i];
+    launch.windows[i] = {s->bound_remote[i], reinterpret_cast<uint64_t>(s->remote) + offsets[i], sizes[i]};
+  }
+  for (size_t i = 0; i < count_local; ++i) {
+    if (local_offsets[i] % 64 || !in_range(*s, local_offsets[i], local_sizes[i])) return -1;
+    s->bound_local[i] = base + local_offsets[i];
+  }
+  TRY(aclrtBinaryLoadFromData(image, size, nullptr, &s->local_binary));
+  TRY(aclrtBinaryGetFunction(s->local_binary, symbol, &s->local_function));
+  TRY(aclrtMemcpy(s->record, sizeof(launch), &launch, sizeof(launch), ACL_MEMCPY_HOST_TO_DEVICE));
+  s->bound_remote[count] = reinterpret_cast<uint64_t>(s->record);
+  s->remote_count = count;
+  s->local_count = count_local;
+  s->local_blocks = blocks;
+  return 0;
+}
+extern "C" int tl_jetty_launch_pair(State* s) {
+  TRY(check_device(*s));
+  if (!s->remote_count || !s->local_count || !s->local_function) return -1;
+  TRY(aclrtLaunchKernelWithHostArgs(s->function, 1, s->stream, nullptr,
+       s->bound_remote.data(), (s->remote_count+1)*sizeof(uint64_t), nullptr, 0));
+  return report("launch local epilogue", aclrtLaunchKernelWithHostArgs(s->local_function,
+       s->local_blocks, s->stream, nullptr, s->bound_local.data(),
+       s->local_count*sizeof(uint64_t), nullptr, 0));
 }

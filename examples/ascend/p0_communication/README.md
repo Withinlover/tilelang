@@ -100,3 +100,26 @@ Earlier AOT/legacy control kernels used by compiler regressions live under
 `testing/ascend/fixtures/distributed/`; they are not example launchers. MC2
 currently has [compiler tests](../../../testing/ascend/target/test_distributed_mc2.py),
 not a runnable collective Host example.
+
+### Fixed-route BF16 Combine on two Ascend 950 cards
+
+Build TileLang once with the distributed Host adapter
+(`-DTILELANG_ASCEND_DISTRIBUTED_HOST=ON`) and use matching CANN/Jetty headers.
+If the installed SDK does not include the Jetty device headers, set
+`TILELANG_ASCEND_JETTY_INCLUDE` to a compatible AICore include directory.
+
+```bash
+HCCL_NPU_SOCKET_PORT_RANGE=auto python examples/ascend/p0_communication/jetty_bf16_combine.py \
+  --devices 2 3 --rounds 30
+```
+
+The Python example compiles a one-AIV Jetty exchange and an eight-AIV SIMD
+epilogue. The shared Host library prebinds both kernels and launches them on
+one stream. Each rank validates the actual receives and BF16 outputs against
+an independent CPU reference. Use `--acquire` for the conservative full-window
+visibility control. The default DMA path is specific to this tested combination
+of hardware, stream ordering and GM-to-UB consumption.
+
+This is Combine only, with 128 tokens/rank, hidden size 7168, one local plus
+one remote expert result per token, and a compact fixed layout. It does not
+implement dynamic routes, expert-major buffers, Dispatch or expert GEMM.
