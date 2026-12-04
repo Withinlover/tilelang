@@ -185,3 +185,64 @@ def test_default_adapter_and_in_memory_launch(configure):
     finally:
         dist.finalize(ctx=ctx)
     assert configure.calls == ["open", "load", "launch", "sync", "close"]
+
+
+@pytest.mark.parametrize("drain_status", [0, 9])
+def test_jetty_pair_keeps_pending_work_after_partial_submit(configure, drain_status):
+    from types import SimpleNamespace
+
+    def bind(*args):
+        return configure.record("bind-pair")
+
+    def submit(*args):
+        configure.record("comm-submitted")
+        return 17  # The second launch failed after communication was queued.
+
+    def sync(*args):
+        configure.record("sync")
+        return drain_status
+
+    configure.lib = SimpleNamespace(tl_jetty_bind_pair=bind, tl_jetty_launch_pair=submit)
+    configure.sync = sync
+    ctx = dist.init(config=config())
+    win = dist.alloc_window((8,), "int32", ctx=ctx)
+    image = dist.JettyKernel(b"fake", (((8,), "int32"),))
+    issue = ctx.prepare_pair(image, (win,), image, (win,), blocks=8)
+
+    with pytest.raises(RuntimeError, match="launch pair"):
+        issue()
+    assert ctx.failed and ctx.work is not None and not ctx.work.done
+    with pytest.raises(RuntimeError, match="closed or failed"):
+        dist.close(win)
+    if drain_status:
+        with pytest.raises(RuntimeError, match="drain before close"):
+            dist.finalize(ctx=ctx)
+        assert "close" not in configure.calls and ctx.work is not None
+        configure.sync = lambda *args: configure.record("retry-sync")
+    dist.finalize(ctx=ctx)
+    expected = ["open", "load", "bind-pair", "comm-submitted", "sync"]
+    if drain_status:
+        expected.append("retry-sync")
+    assert configure.calls == [*expected, "close"]
+
+
+def test_eight_ranks_use_opt_in_ring_policy(configure):
+    from types import SimpleNamespace
+
+    def open_world(rank, world, root, length, size, out):
+        assert (rank, world) == (7, 8)
+        out._obj.value = 7
+        return configure.record("open-world")
+
+    configure.lib = SimpleNamespace(tl_jetty_open_world=open_world)
+    dist.configure_hccl(rank=7, world_size=8, root_info=bytes(dist.ROOT_INFO_BYTES))
+
+    def gather(tag, value):
+        return (value,) * 8
+
+    with pytest.raises(ValueError, match="requires 2 ranks"):
+        dist.init(config=config(gather))
+    ctx = dist.init(config=dist.InitConfig("ubc_ctp", "hccl_comm", "ring_next", "test.so", gather))
+    assert (ctx.rank, ctx.size) == (7, 8)
+    dist.finalize(ctx=ctx)
+    assert configure.calls == ["open-world", "close"]

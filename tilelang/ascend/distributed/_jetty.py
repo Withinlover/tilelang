@@ -29,10 +29,10 @@ class InitConfig:
 
     def validate(self):
         key = (self.transport, self.channel_init, self.queue_policy)
-        if key != ("ubc_ctp", "hccl_comm", "per_peer"):
+        if key not in {("ubc_ctp", "hccl_comm", "per_peer"), ("ubc_ctp", "hccl_comm", "ring_next")}:
             raise NotImplementedError(f"Unsupported explicit Host configuration: {key!r}")
         if not callable(self.rendezvous):
-            raise ValueError("The CTP spike requires a two-rank allgather callback")
+            raise ValueError("The CTP spike requires a rank-ordered allgather callback")
         if type(self.workspace_bytes) is not int or not 0 < self.workspace_bytes < 2**63 or self.workspace_bytes % _ALIGNMENT:
             raise ValueError("workspace_bytes must be a positive multiple of 64")
         if type(self.timeout_ms) is not int or not 0 < self.timeout_ms <= 2**31 - 1:
@@ -105,7 +105,7 @@ def jetty_root_info(*, library=None):
 
 
 def compile_jetty(func, *, experimental=False):
-    """Compile a static two-rank Jetty kernel and derive its device window ABI."""
+    """Compile a static one-SQ Jetty kernel and derive its device window ABI."""
     from .codegen import compile_device, export_source
 
     artifact = export_source(func, backend="jetty")
@@ -141,10 +141,12 @@ class _JettyWorld:
         config.validate()
         if stream is not None:
             raise ValueError("The CTP spike uses an owned ACL stream")
-        if launch.size != 2 or launch.root_info is None:
-            raise ValueError("The CTP spike requires exactly two ranks and an owned HCCL communicator")
+        expected_size = 8 if config.queue_policy == "ring_next" else 2
+        if launch.size != expected_size or launch.root_info is None:
+            raise ValueError(f"CTP {config.queue_policy} requires {expected_size} ranks and an owned communicator")
         self.config = config
         self.rank = launch.rank
+        self.size = launch.size
         self.cursor = 0
         self.windows = set()
         self.work = None
@@ -161,9 +163,15 @@ class _JettyWorld:
         if error is not None:
             raise RuntimeError(error)
         root = C.create_string_buffer(launch.root_info, len(launch.root_info))
-        error = self.capture(
-            lambda: self.native.check(self.native.open(self.rank, root, len(root), config.workspace_bytes, C.byref(self.handle)), "open")
-        )
+        def open_world():
+            args = (root, len(root), config.workspace_bytes, C.byref(self.handle))
+            if self.size == 2:
+                return self.native.open(self.rank, *args)
+            fn = self.native.lib.tl_jetty_open_world
+            fn.argtypes, fn.restype = (_I, _I, _P, _S, _S, C.POINTER(_P)), _I
+            return fn(self.rank, self.size, *args)
+
+        error = self.capture(lambda: self.native.check(open_world(), "open"))
         try:
             self.agree("ready", error)
             if error is not None:
@@ -189,9 +197,9 @@ class _JettyWorld:
     def agree(self, tag, value):
         """rendezvous(tag,value) must return rank-ordered values on both ranks."""
         values = self.config.rendezvous(tag, value)
-        if not isinstance(values, (tuple, list)) or len(values) != 2 or values[self.rank] != value:
-            raise RuntimeError(f"Invalid two-rank rendezvous at {tag}")
-        if values[0] != values[1]:
+        if not isinstance(values, (tuple, list)) or len(values) != self.size or values[self.rank] != value:
+            raise RuntimeError(f"Invalid rank-ordered rendezvous at {tag}")
+        if any(x != value for x in values):
             raise RuntimeError(f"CTP ranks disagree at {tag}: {values!r}")
 
     def require(self, idle=False):
@@ -248,6 +256,8 @@ class _JettyWorld:
         actual = tuple((win.shape, win.dtype) for win in args)
         if actual != kernel.windows:
             raise ValueError("CTP window shapes, dtypes or order don't match the kernel ABI")
+        if getattr(self, "bound_pair", False):
+            raise ValueError("This context has a prepared kernel pair")
         if self.kernel is not None and self.kernel != kernel:
             raise ValueError("This CTP spike reuses only one loaded binary per context")
         return tuple((win.offset, win.shape, win.dtype) for win in args)
@@ -296,6 +306,75 @@ class _JettyWorld:
         self.work = JettyWork(self)
         return self.work
 
+    def prepare_pair(self, jetty, windows, epilogue, local, *, blocks):
+        """Prebind a Jetty kernel and a trusted pointer-only local epilogue once."""
+        error, signature, images = None, None, None
+        try:
+            windows, local = tuple(windows), tuple(local)
+            shape = self._validate_launch(jetty, windows)
+            if self.kernel is not None or type(blocks) is not int or not 1 <= blocks <= 64:
+                raise ValueError("Pair preparation requires a fresh CTP context and 1 to 64 blocks")
+            if not isinstance(epilogue, JettyKernel) or not 0 < len(local) <= _MAX_PARAMS:
+                raise ValueError("Expected a local image and 1 to 16 bound windows")
+            for window in local:
+                self.owns(window)
+            if tuple((w.shape, w.dtype) for w in local) != epilogue.windows:
+                raise ValueError("Local epilogue window ABI mismatch")
+            images = tuple(k.path if isinstance(k.path, bytes) else Path(k.path).read_bytes() for k in (jetty, epilogue))
+            signature = (tuple((sha256(i).hexdigest(), k.symbol) for i, k in zip(images, (jetty, epilogue))),
+                         shape, tuple((w.offset, w.shape, w.dtype) for w in local), blocks)
+            ptr = C.POINTER(_U)
+            bind = self.native.lib.tl_jetty_bind_pair
+            bind.argtypes = (_P, ptr, ptr, _S, _P, _S, C.c_char_p, C.c_uint32, ptr, ptr, _S)
+            bind.restype = _I
+            fire = self.native.lib.tl_jetty_launch_pair
+            fire.argtypes, fire.restype = (_P,), _I
+        except Exception as exc:
+            error = str(exc)
+        self.agree("pair-preflight", error)
+        if error is not None:
+            raise ValueError(error)
+        self.agree("pair-layout", signature)
+
+        def vectors(ws):
+            return (_U * len(ws))(*(w.offset for w in ws)), (_U * len(ws))(*(w.nbytes for w in ws)), len(ws)
+
+        def load():
+            self.native.check(self.native.load(self.handle, images[0], len(images[0]), jetty.symbol.encode()), "load binary")
+            self.native.check(bind(self.handle, *vectors(windows), images[1], len(images[1]),
+                                   epilogue.symbol.encode(), blocks, *vectors(local)), "bind pair")
+
+        try:
+            error = self.capture(load)
+            self.agree("pair-loaded", error)
+            if error is not None:
+                raise RuntimeError(error)
+        except Exception:
+            self.failed = True
+            raise
+        self.kernel = jetty
+        self.kernel_image = signature[0][0][0]
+        self.bound_pair = True
+
+        def submit():
+            from . import _lock
+
+            with _lock:
+                self.require(idle=True)
+                for window in (*windows, *local):
+                    self.owns(window)
+                # Ready input data on both ranks before calling the prepared operation.
+                # The first launch may succeed even if the second returns an error.
+                self.work = JettyWork(self)
+                try:
+                    self.native.check(fire(self.handle), "launch pair")
+                except Exception:
+                    self.failed = True
+                    raise
+                return self.work
+
+        return submit
+
     def wait(self, work):
         self.require()
         if work._world is not self or (not work.done and work is not self.work):
@@ -315,7 +394,12 @@ class _JettyWorld:
         if self.closed:
             return
         if self.work is not None:
-            self.wait(self.work)
+            # A partial submit poisons further operations, but its stream still
+            # owns live binaries and windows until drained. If drain fails, do
+            # not unload or release any resources here.
+            self.native.check(self.native.sync(self.handle, self.config.timeout_ms), "drain before close")
+            self.work.done = True
+            self.work = None
         self.agree("close", None)
         self.native.check(self.native.close(self.handle), "close")
         self.handle = _P()

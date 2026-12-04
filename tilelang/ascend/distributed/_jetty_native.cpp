@@ -1,4 +1,4 @@
-// Experimental Host adapter for the private two-rank, one-AIV Jetty ABI.
+// Experimental Host adapter for the private one-outbound-SQ Jetty ABI.
 #include <acl/acl.h>
 #if __has_include(<hccl/hccl.h>)
 #include <hccl/hccl.h>
@@ -24,6 +24,7 @@ using tl::dist_p0::kMaxParams;
 struct State {
   int device{};
   int rank{};
+  int world{2};
   size_t capacity{};
   HcclComm comm{};
   HcclMemHandle registration{};
@@ -32,6 +33,13 @@ struct State {
   void *local{}, *remote{}, *table{}, *record{};
   aclrtBinHandle binary{};
   aclrtFuncHandle function{};
+  aclrtBinHandle local_binary{};
+  aclrtFuncHandle local_function{};
+  std::array<uint64_t, kMaxParams + 1> bound_remote{};
+  std::array<uint64_t, kMaxParams> bound_local{};
+  size_t remote_count{}, local_count{};
+  uint32_t local_blocks{};
+
 };
 
 int report(const char* operation, int status) {
@@ -41,7 +49,7 @@ int report(const char* operation, int status) {
 #define TRY(expr) do { int rc = (expr); if (rc) return report(#expr, rc); } while (0)
 
 int setup(State& s, const HcclRootInfo& root) {
-  TRY(HcclCommInitRootInfo(2, &root, s.rank, &s.comm));
+  TRY(HcclCommInitRootInfo(s.world, &root, s.rank, &s.comm));
   TRY(aclrtCreateStream(&s.stream));
   TRY(aclrtMalloc(&s.local, s.capacity, ACL_MEM_MALLOC_HUGE_ONLY));
   TRY(aclrtMemset(s.local, s.capacity, 0, s.capacity));
@@ -53,29 +61,42 @@ int setup(State& s, const HcclRootInfo& root) {
   TRY(HcclRankGraphGetLayers(s.comm, &ids, &count));
   if (!ids || !count) return report("empty rank graph", -1);
   const std::vector<uint32_t> layers(ids, ids + count);
-  HcclChannelDesc desc{};
-  TRY(HcclChannelDescInit(&desc, 1));
-  bool found = false;
-  for (auto layer : layers) {
-    CommLink* links{};
-    uint32_t link_count{};
-    TRY(HcclRankGraphGetLinks(s.comm, layer, s.rank, 1 - s.rank, &links, &link_count));
-    for (uint32_t i = 0; i < link_count; ++i) {
-      if (links[i].linkAttr.linkProtocol != COMM_PROTOCOL_UBC_CTP) continue;
-      desc.localEndpoint = links[i].srcEndpointDesc;
-      desc.remoteEndpoint = links[i].dstEndpointDesc;
-      found = true;
-      break;
+  const uint32_t successor = (s.rank + 1) % s.world;
+  const uint32_t predecessor = (s.rank + s.world - 1) % s.world;
+  const uint32_t peers[] = {successor, predecessor};
+  const uint32_t num_peers = s.world == 2 ? 1 : 2;
+  std::array<HcclChannelDesc, 2> desc{};
+  std::array<ChannelHandle, 2> channels{};
+  TRY(HcclChannelDescInit(desc.data(), num_peers));
+  for (uint32_t j = 0; j < num_peers; ++j) {
+    bool found = false;
+    for (auto layer : layers) {
+      CommLink* links{};
+      uint32_t link_count{};
+      TRY(HcclRankGraphGetLinks(s.comm, layer, s.rank, peers[j], &links, &link_count));
+      for (uint32_t i = 0; i < link_count; ++i) {
+        if (links[i].linkAttr.linkProtocol != COMM_PROTOCOL_UBC_CTP) continue;
+        desc[j].localEndpoint = links[i].srcEndpointDesc;
+        desc[j].remoteEndpoint = links[i].dstEndpointDesc;
+        found = true;
+        break;
+      }
+      if (found) break;
     }
-    if (found) break;
+    if (!found) {
+      std::fprintf(stderr, "TileLang Jetty Host: no UBC_CTP link from rank %d to %u\n", s.rank, peers[j]);
+      return -1;
+    }
+    desc[j].remoteRank = peers[j];
+    desc[j].channelProtocol = COMM_PROTOCOL_UBC_CTP;
+    desc[j].notifyNum = 2;
+    desc[j].memHandles = &s.registration;
+    desc[j].memHandleNum = 1;
   }
-  if (!found) return report("no UBC_CTP peer link", -1);
-  desc.remoteRank = 1 - s.rank;
-  desc.channelProtocol = COMM_PROTOCOL_UBC_CTP;
-  desc.notifyNum = 2;
-  desc.memHandles = &s.registration;
-  desc.memHandleNum = 1;
-  TRY(HcclChannelAcquire(s.comm, COMM_ENGINE_AIV, &desc, 1, &s.channel));
+  // The predecessor acquires the reciprocal endpoint. Only the successor
+  // channel is published to the device's one-SQ launch ABI.
+  TRY(HcclChannelAcquire(s.comm, COMM_ENGINE_AIV, desc.data(), num_peers, channels.data()));
+  s.channel = channels[0];
   CommMem* remote{};
   char** tags{};
   count = 0;
@@ -96,6 +117,7 @@ int setup(State& s, const HcclRootInfo& root) {
 }
 
 int release(State& s) {
+  if (s.local_binary) { TRY(aclrtBinaryUnLoad(s.local_binary)); s.local_binary = nullptr; }
   if (s.binary) { TRY(aclrtBinaryUnLoad(s.binary)); s.binary = nullptr; }
   if (s.comm) { TRY(HcclCommDestroy(s.comm)); s.comm = nullptr; }
   if (s.record) { TRY(aclrtFree(s.record)); s.record = nullptr; }
@@ -124,8 +146,8 @@ extern "C" int tl_jetty_root(void* out, size_t size) {
   return 0;
 }
 
-extern "C" int tl_jetty_open(int rank, const void* root, size_t size, size_t capacity, State** out) {
-  if (!root || !out || rank < 0 || rank > 1 || size != sizeof(HcclRootInfo) || !capacity) return -1;
+extern "C" int tl_jetty_open_world(int rank, int world, const void* root, size_t size, size_t capacity, State** out) {
+  if (!root || !out || (world != 2 && world != 8) || rank < 0 || rank >= world || size != sizeof(HcclRootInfo) || !capacity) return -1;
   *out = nullptr;
   int device{};
   TRY(aclrtGetDevice(&device));
@@ -133,11 +155,16 @@ extern "C" int tl_jetty_open(int rank, const void* root, size_t size, size_t cap
   if (!s) return -1;
   *out = s;
   s->rank = rank;
+  s->world = world;
   s->device = device;
   s->capacity = capacity;
   HcclRootInfo copy{};
   std::memcpy(&copy, root, size);
   return setup(*s, copy);
+}
+
+extern "C" int tl_jetty_open(int rank, const void* root, size_t size, size_t capacity, State** out) {
+  return tl_jetty_open_world(rank, 2, root, size, capacity, out);
 }
 
 extern "C" int tl_jetty_sync(State* s, int timeout_ms) {
@@ -174,8 +201,8 @@ extern "C" int tl_jetty_load(State* s, const void* bin, size_t size, const char*
 
 extern "C" int tl_jetty_launch(State* s, const uint64_t* offsets, const uint64_t* sizes, size_t count) {
   TRY(check_device(*s));
-  if (!s->function || !count || count > kMaxParams) return -1;
-  Launch launch{reinterpret_cast<uint64_t>(s->table), s->rank, 2, {}};
+  if (!s->function || s->remote_count || !count || count > kMaxParams) return -1;
+  Launch launch{reinterpret_cast<uint64_t>(s->table), s->rank, s->world, {}};
   std::array<uint64_t, kMaxParams + 1> args{};
   for (size_t i = 0; i < count; ++i) {
     if (offsets[i] % 64 || !in_range(*s, offsets[i], sizes[i])) return -1;
@@ -188,4 +215,42 @@ extern "C" int tl_jetty_launch(State* s, const uint64_t* offsets, const uint64_t
   return report("aclrtLaunchKernelWithHostArgs",
       aclrtLaunchKernelWithHostArgs(s->function, 1, s->stream, nullptr,
                                   args.data(), (count + 1) * sizeof(uint64_t), nullptr, 0));
+}
+
+// Bind two trusted device binaries to the same registered arena and owned stream.
+extern "C" int tl_jetty_bind_pair(State* s, const uint64_t* offsets, const uint64_t* sizes,
+    size_t count, const void* image, size_t size, const char* symbol, uint32_t blocks,
+    const uint64_t* local_offsets, const uint64_t* local_sizes, size_t count_local) {
+  TRY(check_device(*s));
+  if (!s->function || s->remote_count || s->local_binary || !image || !size || !symbol ||
+      !blocks || blocks > 64 || !count || count > kMaxParams || !count_local ||
+      count_local > kMaxParams || !offsets || !sizes || !local_offsets || !local_sizes) return -1;
+  const auto base = reinterpret_cast<uint64_t>(s->local);
+  Launch launch{reinterpret_cast<uint64_t>(s->table), s->rank, s->world, {}};
+  for (size_t i = 0; i < count; ++i) {
+    if (offsets[i] % 64 || !in_range(*s, offsets[i], sizes[i])) return -1;
+    s->bound_remote[i] = base + offsets[i];
+    launch.windows[i] = {s->bound_remote[i], reinterpret_cast<uint64_t>(s->remote) + offsets[i], sizes[i]};
+  }
+  for (size_t i = 0; i < count_local; ++i) {
+    if (local_offsets[i] % 64 || !in_range(*s, local_offsets[i], local_sizes[i])) return -1;
+    s->bound_local[i] = base + local_offsets[i];
+  }
+  TRY(aclrtBinaryLoadFromData(image, size, nullptr, &s->local_binary));
+  TRY(aclrtBinaryGetFunction(s->local_binary, symbol, &s->local_function));
+  TRY(aclrtMemcpy(s->record, sizeof(launch), &launch, sizeof(launch), ACL_MEMCPY_HOST_TO_DEVICE));
+  s->bound_remote[count] = reinterpret_cast<uint64_t>(s->record);
+  s->remote_count = count;
+  s->local_count = count_local;
+  s->local_blocks = blocks;
+  return 0;
+}
+extern "C" int tl_jetty_launch_pair(State* s) {
+  TRY(check_device(*s));
+  if (!s->remote_count || !s->local_count || !s->local_function) return -1;
+  TRY(aclrtLaunchKernelWithHostArgs(s->function, 1, s->stream, nullptr,
+       s->bound_remote.data(), (s->remote_count+1)*sizeof(uint64_t), nullptr, 0));
+  return report("launch local epilogue", aclrtLaunchKernelWithHostArgs(s->local_function,
+       s->local_blocks, s->stream, nullptr, s->bound_local.data(),
+       s->local_count*sizeof(uint64_t), nullptr, 0));
 }

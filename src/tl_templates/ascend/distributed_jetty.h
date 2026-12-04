@@ -29,7 +29,7 @@ struct Work {
 class Context {
 public:
   __aicore__ explicit Context(__gm__ const Launch *launch) : launch_(launch) {
-    Require(WorldSize() == 2 && (Rank() == 0 || Rank() == 1) &&
+    Require((WorldSize() == 2 || WorldSize() == 8) && Rank() >= 0 && Rank() < WorldSize() &&
             launch_->jetty_table != 0);
     pipe_.InitBuffer(peer_buf_, sizeof(AscendC::HcommJettyPeerInfo));
     pipe_.InitBuffer(jetty_buf_, sizeof(AscendC::HcommJettyInfo));
@@ -38,6 +38,7 @@ public:
 
   __aicore__ int32_t Rank() const { return launch_->rank; }
   __aicore__ int32_t WorldSize() const { return launch_->world; }
+  __aicore__ int32_t OutboundPeer() const { return (Rank() + 1) % WorldSize(); }
 
   __aicore__ Work EnqueueWrite(Region src, Remote dst) {
     CheckTransfer(src, dst.region);
@@ -128,7 +129,7 @@ public:
   }
 
   __aicore__ void Quiet(int32_t peer) {
-    Require(peer == -1 || peer == 1 - Rank());
+    Require(peer == -1 || peer == OutboundPeer());
     DrainThrough(published_);
   }
 
@@ -191,7 +192,7 @@ private:
   }
 
   __aicore__ Work Begin(int32_t peer, uint8_t kind, Region local) {
-    Require(peer == 1 - Rank() && issued_ != UINT32_MAX);
+    Require(peer == OutboundPeer() && issued_ != UINT32_MAX);
     // Drain only before opening a batch. Even a full batch plus prior
     // outstanding writes occupies at most 15 entries in the >=16-entry SQ.
     if (issued_ == published_ && issued_ - completed_ >= kMaxBatch)
@@ -201,13 +202,13 @@ private:
   }
 
   __aicore__ void CheckNext(Work work, uint32_t &through) const {
-    Require(work.peer == 1 - Rank() && work.seq == through + 1 &&
+    Require(work.peer == OutboundPeer() && work.seq == through + 1 &&
             work.seq <= issued_);
     through = work.seq;
   }
 
   __aicore__ void CheckPublished(Work work) const {
-    Require(work.seq > 0 && work.seq <= published_ && work.peer == 1 - Rank());
+    Require(work.seq > 0 && work.seq <= published_ && work.peer == OutboundPeer());
   }
 
   __aicore__ void RequireWriteDependency(Remote flag, Work work, uint32_t &through) const {
