@@ -29,7 +29,7 @@ struct Work {
 class Context {
 public:
   __aicore__ explicit Context(__gm__ const Launch *launch) : launch_(launch) {
-    Require((WorldSize() == 2 || WorldSize() == 8) && Rank() >= 0 && Rank() < WorldSize() &&
+    Require((WorldSize() == 2 || WorldSize() == 4 || WorldSize() == 8) && Rank() >= 0 && Rank() < WorldSize() &&
             launch_->jetty_table != 0);
     pipe_.InitBuffer(peer_buf_, sizeof(AscendC::HcommJettyPeerInfo));
     pipe_.InitBuffer(jetty_buf_, sizeof(AscendC::HcommJettyInfo));

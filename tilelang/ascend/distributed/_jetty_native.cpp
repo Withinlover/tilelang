@@ -147,7 +147,7 @@ extern "C" int tl_jetty_root(void* out, size_t size) {
 }
 
 extern "C" int tl_jetty_open_world(int rank, int world, const void* root, size_t size, size_t capacity, State** out) {
-  if (!root || !out || (world != 2 && world != 8) || rank < 0 || rank >= world || size != sizeof(HcclRootInfo) || !capacity) return -1;
+  if (!root || !out || (world != 2 && world != 4 && world != 8) || rank < 0 || rank >= world || size != sizeof(HcclRootInfo) || !capacity) return -1;
   *out = nullptr;
   int device{};
   TRY(aclrtGetDevice(&device));

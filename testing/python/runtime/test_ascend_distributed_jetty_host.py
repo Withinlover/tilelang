@@ -246,3 +246,53 @@ def test_eight_ranks_use_opt_in_ring_policy(configure):
     assert (ctx.rank, ctx.size) == (7, 8)
     dist.finalize(ctx=ctx)
     assert configure.calls == ["open-world", "close"]
+
+
+def test_compile_for_live_ring(configure, monkeypatch):
+    import runpy
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from tilelang.ascend import language as T
+    from tilelang.ascend.distributed import codegen
+
+    example = Path(__file__).resolve().parents[3] / "examples/ascend/p0_communication/jetty_bf16_combine.py"
+    transfer = runpy.run_path(str(example))["transfer"]
+
+    def compile_image(artifact, *, experimental_jetty):
+        assert experimental_jetty and "((tl_p0_context.Rank() + 1) & 3)" in artifact.source
+        return b"test-image"
+
+    def open_world(rank, world, *args):
+        assert (rank, world) == (0, 4)
+        args[-1]._obj.value = 7
+        return configure.record("open-world")
+
+    configure.lib = SimpleNamespace(tl_jetty_open_world=open_world)
+    monkeypatch.setattr(codegen, "compile_device", compile_image)
+    dist.configure_hccl(rank=0, world_size=4, root_info=bytes(dist.ROOT_INFO_BYTES))
+    cfg = dist.InitConfig("ubc_ctp", "hccl_comm", "ring_next", rendezvous=lambda _, v: [v] * 4)
+    ctx = dist.init(config=cfg)
+    try:
+        image = dist.compile_kernel(transfer(False), ctx=ctx, experimental=True)
+        assert image.world_size == 4
+
+        @T.prim_func
+        def wrong_peer(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
+            with T.Kernel(1):
+                T.wait(T.get(T.remote(A[:], peer=(T.rank() + 1) % 2), B[:]))
+
+        with pytest.raises(ValueError, match="successor.*rank 1"):
+            dist.compile_kernel(wrong_peer, ctx=ctx, experimental=True)
+    finally:
+        dist.finalize(ctx=ctx)
+
+    dist.configure_hccl(rank=0, world_size=2, root_info=bytes(dist.ROOT_INFO_BYTES))
+    ctx = dist.init(config=config(workspace_bytes=16 << 20))
+    try:
+        args = [dist.alloc_window(shape, dtype, ctx=ctx) for shape, dtype in image.windows]
+        with pytest.raises(ValueError, match="does not match context"):
+            dist.launch(image, *args, ctx=ctx)
+        assert "load" not in configure.calls and "launch" not in configure.calls
+    finally:
+        dist.finalize(ctx=ctx)

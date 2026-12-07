@@ -5,7 +5,7 @@ Explicit Jetty work enters target TIR directly, and is verified before
 automatic publication is inserted into the same physical queue.
 """
 
-from tvm import ir, tirx
+from tvm import arith, ir, tirx
 
 from .distributed_p0 import _op_name, _PREFIX
 
@@ -40,6 +40,30 @@ _HCOMM_EFFECTS = {
 _STAGED = set(_HCOMM_SUBMIT.values())
 _EXPLICIT_JETTY = _STAGED | {"jetty_commit_batch", "jetty_wait_transport", "jetty_release", "jetty_poll", "jetty_acquire"}
 _TARGET_JETTY = _EXPLICIT_JETTY | {"jetty_commit", "jetty_wait", "jetty_quiet", "jetty_read_signal"}
+
+
+def verify_jetty_peers(func: tirx.PrimFunc, world_size: int) -> None:
+    """Check that each logical rank uses its single outgoing channel."""
+    peer_ops = {_PREFIX + op for op in ("remote", "hcomm_quiet", "jetty_quiet")}
+    # The image is shared. Substitute rank only in the proof, never in the result.
+    for rank in range(world_size):
+        analyzer = arith.Analyzer()
+        expected = (rank + 1) % world_size
+
+        def check(node):
+            name = _op_name(node)
+            if name == _PREFIX + "rank":
+                return tirx.const(rank, node.dtype)
+            if isinstance(node, tirx.Bind) and str(node.var.dtype) == "int32":
+                analyzer.bind(node.var, node.value)
+            if name in peer_ops:
+                peer = analyzer.simplify(node.args[-1])
+                if name.endswith("_quiet") and analyzer.can_prove(peer == -1):
+                    return
+                if not analyzer.can_prove(peer == expected):
+                    raise ValueError(f"Jetty cannot prove peer {peer} is the successor {expected} for rank {rank}")
+
+        tirx.stmt_functor.ir_transform(func.body, None, check, ["tirx.Call", "tirx.Bind"])
 
 
 def _verify_stage(body, allowed, stage):

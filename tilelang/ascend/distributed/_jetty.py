@@ -46,6 +46,8 @@ class JettyKernel:
     path: str | Path | bytes
     windows: tuple
     symbol: str = "jetty_protocol_kernel"
+    # Only context-specialized images bake in the rank count.
+    world_size: int | None = None
 
 
 @dataclass(eq=False, frozen=True)
@@ -106,8 +108,18 @@ def jetty_root_info(*, library=None):
 
 def compile_jetty(func, *, experimental=False):
     """Compile a static one-SQ Jetty kernel and derive its device window ABI."""
+    return _compile_jetty(func, experimental=experimental)
+
+
+def _compile_jetty(func, *, experimental=False, world_size=None):
     from .codegen import compile_device, export_source
 
+    if world_size is not None:
+        from ..transform.distributed_jetty import verify_jetty_peers
+        from ..transform.distributed_p0 import specialize_world_size
+
+        func = specialize_world_size(func, world_size)
+        verify_jetty_peers(func, world_size)
     artifact = export_source(func, backend="jetty")
     specs = {}
     for param in func.params:
@@ -133,7 +145,7 @@ def compile_jetty(func, *, experimental=False):
     if len(specs) != len(func.params) or set(specs) != set(artifact.device_params):
         raise ValueError("Jetty cannot map the original buffers to the device ABI")
     image = bytes(compile_device(artifact, experimental_jetty=experimental))
-    return JettyKernel(image, tuple(specs[k] for k in artifact.device_params), artifact.symbol)
+    return JettyKernel(image, tuple(specs[k] for k in artifact.device_params), artifact.symbol, world_size)
 
 
 class _JettyWorld:
@@ -141,9 +153,10 @@ class _JettyWorld:
         config.validate()
         if stream is not None:
             raise ValueError("The CTP spike uses an owned ACL stream")
-        expected_size = 8 if config.queue_policy == "ring_next" else 2
-        if launch.size != expected_size or launch.root_info is None:
-            raise ValueError(f"CTP {config.queue_policy} requires {expected_size} ranks and an owned communicator")
+        sizes = (4, 8) if config.queue_policy == "ring_next" else (2,)
+        if launch.size not in sizes or launch.root_info is None:
+            allowed = " or ".join(map(str, sizes))
+            raise ValueError(f"CTP {config.queue_policy} requires {allowed} ranks and an owned communicator")
         self.config = config
         self.rank = launch.rank
         self.size = launch.size
@@ -251,6 +264,8 @@ class _JettyWorld:
         self.require(idle=True)
         if not isinstance(kernel, JettyKernel) or not 0 < len(args) <= _MAX_PARAMS:
             raise ValueError("Expected a private CTP AIBIN and 1 to 16 windows")
+        if kernel.world_size is not None and kernel.world_size != self.size:
+            raise ValueError(f"Compiled world size {kernel.world_size} does not match context size {self.size}")
         for win in args:
             self.owns(win)
         actual = tuple((win.shape, win.dtype) for win in args)
@@ -316,6 +331,8 @@ class _JettyWorld:
                 raise ValueError("Pair preparation requires a fresh CTP context and 1 to 64 blocks")
             if not isinstance(epilogue, JettyKernel) or not 0 < len(local) <= _MAX_PARAMS:
                 raise ValueError("Expected a local image and 1 to 16 bound windows")
+            if epilogue.world_size is not None:
+                raise ValueError("The local epilogue cannot use the Jetty launch-record ABI")
             for window in local:
                 self.owns(window)
             if tuple((w.shape, w.dtype) for w in local) != epilogue.windows:
