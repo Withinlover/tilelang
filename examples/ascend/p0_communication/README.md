@@ -132,3 +132,34 @@ not four separate EP2 groups and does not model all-to-all expert routing.
 This is Combine only, with 128 tokens/rank, hidden size 7168, one local plus
 one remote expert result per token, and a compact fixed layout. It does not
 implement dynamic routes, expert-major buffers, Dispatch or expert GEMM.
+
+### Returning separate features and top-2 weights
+
+When the return packet carries features and weights but the caller needs
+separate output tensors, the local combine epilogue can write both outputs
+while reducing the two feature rows. For the packed representation below this
+saves one launch and one write and read of the intermediate packet.
+The compact, feature-only example above already writes its final output directly.
+
+Each input row stores BF16 features followed by an eight-word trailer.
+The first two trailer words carry FP32 weight bits. Each slot has at most one
+contributing packet and every absent contribution has all-zero bits. The
+example adds feature values in FP32 and rounds to BF16. Four consecutive
+rows share one aligned weight store. The last partial group writes exactly
+its valid weights. The kernel supports contiguous buffers, positive row counts,
+and hidden sizes from 64 through 8192 in multiples of 64.
+
+From the repository root, run the local comparison on one A5 device with a
+matching Ascend build of TileLang and PyTorch:
+
+```bash
+python examples/ascend/p0_communication/bench_packed_combine_epilogue.py \
+  --shape 33 512 --shape 64 7168 --output combine.json
+```
+
+Omit the shape arguments for the full sweep. The script checks both paths
+against a CPU reference, including the raw weight bits and guards around
+both outputs. It alternates a two-kernel reduce/unpack reference with the
+fused kernel. The JSON includes synchronized call latency and per-call stream
+time for a replayed graph of 16 operations. Both measurements cover only the
+local epilogue after the two packets are available.
