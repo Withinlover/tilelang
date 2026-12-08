@@ -37,16 +37,26 @@ and a successful HCCL channel initialization are still required.
 ### Compile for an initialized communication domain
 
 `dist.compile_kernel(func, ctx=ctx)` takes a distributed PrimFunc. For example,
-the BF16 Combine exchange computes its peer as `(T.rank() + 1) % T.world_size()`.
+the default BF16 Combine ring computes its peer as `(T.rank() + 1) % T.world_size()`.
 
 ```python
 ctx = dist.init(config=cfg)  # after configure_hccl on each rank
 exchange = dist.compile_kernel(transfer(acquire=False), ctx=ctx, experimental=True)
 ```
 
-Jetty folds the domain size into the exchange and checks the outgoing peer
-for every rank. Rank, device IDs, addresses and channel handles remain runtime
-values. Launch rejects a specialized image compiled for a different world size.
+Jetty reads `T.world_size()` at runtime by default. The same image can be
+bound in another supported domain when its window and peer requirements match.
+The Jetty adapter creates the communicator and registers memory at init.
+On first launch or pair preparation, it resolves the kernel's peer expressions,
+acquires the required channels, and records the outbound rank for the device.
+Each rank needs one outgoing peer and one incoming peer. All peer expressions
+must resolve to the same destination for a given rank and world size. The
+resolver does not use branch conditions to discard unreachable accesses.
+Rebuild both the Jetty Host library and device images for the updated launch ABI.
+Rank, device IDs, addresses and channel handles remain runtime values.
+
+Pass `specialize_world_size=True` to `dist.compile_kernel` to fold the Jetty
+domain size into the image. Only bind that image to domains of the same size.
 
 For standalone Mesh, use `mesh.shape` when constructing the PrimFunc. Its
 coordinates and buffer shapes are already static by the time compilation starts.
@@ -145,12 +155,19 @@ an independent CPU reference. Use `--acquire` for the conservative full-window
 visibility control. The default DMA path is specific to this tested combination
 of hardware, stream ordering and GM-to-UB consumption.
 
-EP2 exchanges with the other rank. EP4 and EP8 use one directed ring in
-device-list order. Each rank writes to its successor and receives from its
-predecessor. Neighboring pairs require UBC_CTP links in both directions.
-Rank 0 compiles the exchange for the initialized domain and shares the image.
-To exercise the experimental EP4 path, pass four device IDs after rebuilding
-the native Host adapter.
+The example uses one communicator for 2, 4, or 8 ranks in device-list order.
+The default `--pattern ring` sends to the next rank. With `--pattern pair`,
+adjacent ranks exchange with each other (`rank ^ 1`). Both patterns require
+bidirectional UBC_CTP links between communicating neighbors. Both use the
+same `per_peer` queue policy. The legacy `ring_next` spelling is an alias
+and does not select the communication pattern.
+
+For example, run pairs 0–1 and 2–3 in the same four-rank domain:
+
+```bash
+HCCL_NPU_SOCKET_PORT_RANGE=auto python examples/ascend/p0_communication/jetty_bf16_combine.py \
+  --devices 0 1 2 3 --pattern pair
+```
 
 This is Combine only, with 128 tokens/rank, hidden size 7168, one local plus
 one remote expert result per token, and a compact fixed layout. It does not

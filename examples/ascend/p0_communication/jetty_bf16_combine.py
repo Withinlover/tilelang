@@ -1,4 +1,4 @@
-"""Two-, four- or eight-card fixed-route BF16 Combine using Jetty + a TileLang SIMD epilogue.
+"""Two-, four- or eight-card ring or paired BF16 Combine using Jetty + a TileLang SIMD epilogue.
 
 This is not a drop-in DeepEP replacement. Each token has one local and one
 remote expert result with a compact layout. No Dispatch or expert GEMM here.
@@ -48,12 +48,20 @@ PACKED = (N // 2,)
 SIGNAL = (64,)
 
 
-def transfer(acquire):
+def destination(rank, world, pattern):
+    if pattern == "pair":
+        return rank ^ 1
+    if pattern == "ring":
+        return (rank + 1) % world
+    raise ValueError(f"Unknown exchange pattern: {pattern}")
+
+
+def transfer(acquire, pattern="ring"):
     @T.prim_func
     def exchange(Flag: T.Tensor(SIGNAL, "uint64"), Recv: T.Tensor(PACKED, "int32"),
                  Send: T.Tensor(PACKED, "int32")):
         with T.Kernel(1):
-            peer = (T.rank() + 1) % T.world_size()
+            peer = destination(T.rank(), T.world_size(), pattern)
             epoch = Flag[32]
             q = T.queue(0, owner=0)
             ch = T.channel(peer, queue=q)
@@ -98,11 +106,12 @@ def sum_bf16(a, b):
     return ((f + 32767 + ((f >> 16) & 1)) >> 16).astype(np.uint16)
 
 
-def rank_main(rank, devices, values, barrier, epilogue, acquire, rounds):
+def rank_main(rank, devices, values, barrier, epilogue, acquire, rounds, pattern):
     world = len(devices)
     device = devices[rank]
-    predecessor = (rank + world - 1) % world
-    successor = (rank + 1) % world
+    # The reference uses the same mapping as the DSL to generate and check payloads.
+    targets = [destination(r, world, pattern) for r in range(world)]
+    source, target = targets.index(rank), targets[rank]
     acl = ctypes.CDLL("libascendcl.so")
     check(acl.aclInit(None), "init")
     selected, ctx = False, None
@@ -121,14 +130,13 @@ def rank_main(rank, devices, values, barrier, epilogue, acquire, rounds):
 
         root = agree("root", dist.jetty_root_info() if rank == 0 else None)[0]
         dist.configure_hccl(rank=rank, world_size=world, root_info=root)
-        policy = "per_peer" if world == 2 else "ring_next"
-        cfg = dist.InitConfig("ubc_ctp", "hccl_comm", policy, rendezvous=agree, workspace_bytes=16 << 20)
+        cfg = dist.InitConfig("ubc_ctp", "hccl_comm", "per_peer", rendezvous=agree, workspace_bytes=16 << 20)
         ctx = dist.init(config=cfg)
         # All ranks share one image. Propagate compiler errors before binding.
         exchange, error = None, None
         if rank == 0:
             try:
-                exchange = dist.compile_kernel(transfer(acquire), ctx=ctx, experimental=True)
+                exchange = dist.compile_kernel(transfer(acquire, pattern), ctx=ctx, experimental=True)
             except Exception as exc:
                 error = str(exc)
         exchange, error = agree("exchange-image", (exchange, error))[0]
@@ -140,9 +148,9 @@ def rank_main(rank, devices, values, barrier, epilogue, acquire, rounds):
         elapsed = []
         canary = np.full(N, 0x5A5A, dtype=np.uint16).tobytes()
         for i in range(rounds):
-            own, other = partial(rank, rank, i), partial(rank, predecessor, i)
+            own, other = partial(rank, rank, i), partial(rank, source, i)
             local.copy_from(own.tobytes())
-            send.copy_from(partial(successor, rank, i).tobytes())
+            send.copy_from(partial(target, rank, i).tobytes())
             recv.copy_from(canary)
             out.copy_from(canary)
             flags = np.zeros(SIGNAL, dtype=np.uint64)
@@ -174,6 +182,7 @@ def rank_main(rank, devices, values, barrier, epilogue, acquire, rounds):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--devices", nargs="+", required=True, type=int)
+    p.add_argument("--pattern", choices=("ring", "pair"), default="ring")
     p.add_argument("--rounds", type=int, default=8)
     p.add_argument("--acquire", action="store_true", help="Use the explicit whole-window visibility control")
     args = p.parse_args()
@@ -186,7 +195,7 @@ def main():
         values = manager.list([(None, None)] * world)
         barrier = ctx.Barrier(world)
         procs = [
-            ctx.Process(target=rank_main, args=(rank, args.devices, values, barrier, epilogue, args.acquire, args.rounds))
+            ctx.Process(target=rank_main, args=(rank, args.devices, values, barrier, epilogue, args.acquire, args.rounds, args.pattern))
             for rank in range(world)
         ]
         started = []

@@ -21,6 +21,8 @@ namespace {
 using tl::dist_p0::Launch;
 using tl::dist_p0::kMaxParams;
 
+constexpr char tag[] = "tilelang-jetty-host";
+
 struct State {
   int device{};
   int rank{};
@@ -28,7 +30,9 @@ struct State {
   size_t capacity{};
   HcclComm comm{};
   HcclMemHandle registration{};
-  ChannelHandle channel{};
+  std::array<HcclChannelDesc, 2> desc{};
+  uint32_t num_peers{};
+  int outbound_peer{-1};
   aclrtStream stream{};
   void *local{}, *remote{}, *table{}, *record{};
   aclrtBinHandle binary{};
@@ -54,19 +58,22 @@ int setup(State& s, const HcclRootInfo& root) {
   TRY(aclrtMalloc(&s.local, s.capacity, ACL_MEM_MALLOC_HUGE_ONLY));
   TRY(aclrtMemset(s.local, s.capacity, 0, s.capacity));
   CommMem mem{COMM_MEM_TYPE_DEVICE, s.local, s.capacity};
-  constexpr char tag[] = "tilelang-jetty-host";
   TRY(HcclCommMemReg(s.comm, tag, &mem, &s.registration));
+  return 0;
+}
+
+// Check local connectivity on every rank before entering HcclChannelAcquire.
+int prepare(State& s, int outgoing, int incoming) {
+  if (s.num_peers || outgoing < 0 || outgoing >= s.world || outgoing == s.rank ||
+      incoming < 0 || incoming >= s.world || incoming == s.rank) return -1;
   uint32_t* ids{};
   uint32_t count{};
   TRY(HcclRankGraphGetLayers(s.comm, &ids, &count));
   if (!ids || !count) return report("empty rank graph", -1);
   const std::vector<uint32_t> layers(ids, ids + count);
-  const uint32_t successor = (s.rank + 1) % s.world;
-  const uint32_t predecessor = (s.rank + s.world - 1) % s.world;
-  const uint32_t peers[] = {successor, predecessor};
-  const uint32_t num_peers = s.world == 2 ? 1 : 2;
-  std::array<HcclChannelDesc, 2> desc{};
-  std::array<ChannelHandle, 2> channels{};
+  const uint32_t peers[] = {static_cast<uint32_t>(outgoing), static_cast<uint32_t>(incoming)};
+  const uint32_t num_peers = outgoing == incoming ? 1 : 2;
+  auto& desc = s.desc;
   TRY(HcclChannelDescInit(desc.data(), num_peers));
   for (uint32_t j = 0; j < num_peers; ++j) {
     bool found = false;
@@ -93,14 +100,20 @@ int setup(State& s, const HcclRootInfo& root) {
     desc[j].memHandles = &s.registration;
     desc[j].memHandleNum = 1;
   }
-  // The predecessor acquires the reciprocal endpoint. Only the successor
-  // channel is published to the device's one-SQ launch ABI.
-  TRY(HcclChannelAcquire(s.comm, COMM_ENGINE_AIV, desc.data(), num_peers, channels.data()));
-  s.channel = channels[0];
+  s.num_peers = num_peers;
+  return 0;
+}
+
+int connect_channels(State& s) {
+  if (!s.num_peers || s.outbound_peer >= 0) return -1;
+  // The incoming endpoint is reciprocal. Only the outgoing channel is exposed to the SQ.
+  std::array<ChannelHandle, 2> channels{};
+  TRY(HcclChannelAcquire(s.comm, COMM_ENGINE_AIV, s.desc.data(), s.num_peers, channels.data()));
+  s.outbound_peer = s.desc[0].remoteRank;
   CommMem* remote{};
   char** tags{};
-  count = 0;
-  TRY(HcclChannelGetRemoteMems(s.comm, s.channel, &count, &remote, &tags));
+  uint32_t count = 0;
+  TRY(HcclChannelGetRemoteMems(s.comm, channels[0], &count, &remote, &tags));
   for (uint32_t i = 0; remote && tags && i < count; ++i) {
     if (tags[i] && !std::strcmp(tags[i], tag) && remote[i].addr &&
         remote[i].size == s.capacity && remote[i].type == COMM_MEM_TYPE_DEVICE) {
@@ -109,7 +122,7 @@ int setup(State& s, const HcclRootInfo& root) {
     }
   }
   if (!s.remote) return report("matching remote registration not found", -1);
-  const uint64_t handle = static_cast<uint64_t>(s.channel);
+  const uint64_t handle = static_cast<uint64_t>(channels[0]);
   TRY(aclrtMalloc(&s.table, sizeof(handle), ACL_MEM_MALLOC_HUGE_ONLY));
   TRY(aclrtMemcpy(s.table, sizeof(handle), &handle, sizeof(handle), ACL_MEMCPY_HOST_TO_DEVICE));
   TRY(aclrtMalloc(&s.record, sizeof(Launch), ACL_MEM_MALLOC_HUGE_ONLY));
@@ -135,6 +148,20 @@ int check_device(State& s) {
 
 bool in_range(const State& s, uint64_t offset, uint64_t bytes) {
   return bytes && offset <= s.capacity && bytes <= s.capacity - offset;
+}
+
+int write_record(const State& s, const uint64_t* offsets, const uint64_t* sizes,
+                 size_t count, uint64_t* args) {
+  if (!offsets || !sizes || !count || count > kMaxParams) return -1;
+  Launch launch{reinterpret_cast<uint64_t>(s.table), s.rank, s.world, {}, s.outbound_peer};
+  for (size_t i = 0; i < count; ++i) {
+    if (offsets[i] % 64 || !in_range(s, offsets[i], sizes[i])) return -1;
+    args[i] = reinterpret_cast<uint64_t>(s.local) + offsets[i];
+    launch.windows[i] = {args[i], reinterpret_cast<uint64_t>(s.remote) + offsets[i], sizes[i]};
+  }
+  args[count] = reinterpret_cast<uint64_t>(s.record);
+  return report("write launch record", aclrtMemcpy(s.record, sizeof(launch), &launch,
+                                                 sizeof(launch), ACL_MEMCPY_HOST_TO_DEVICE));
 }
 } // namespace
 
@@ -163,8 +190,14 @@ extern "C" int tl_jetty_open_world(int rank, int world, const void* root, size_t
   return setup(*s, copy);
 }
 
-extern "C" int tl_jetty_open(int rank, const void* root, size_t size, size_t capacity, State** out) {
-  return tl_jetty_open_world(rank, 2, root, size, capacity, out);
+extern "C" int tl_jetty_prepare_channels(State* s, int outgoing, int incoming) {
+  TRY(check_device(*s));
+  return prepare(*s, outgoing, incoming);
+}
+
+extern "C" int tl_jetty_connect_channels(State* s) {
+  TRY(check_device(*s));
+  return connect_channels(*s);
 }
 
 extern "C" int tl_jetty_sync(State* s, int timeout_ms) {
@@ -189,7 +222,7 @@ extern "C" int tl_jetty_copy(State* s, uint64_t offset, void* host, size_t bytes
 
 extern "C" int tl_jetty_load(State* s, const void* bin, size_t size, const char* name) {
   TRY(check_device(*s));
-  if (s->binary || !bin || !size || !name) return -1;
+  if (!s->record || s->binary || !bin || !size || !name) return -1;
   TRY(aclrtBinaryLoadFromData(bin, size, nullptr, &s->binary));
   int rc = aclrtBinaryGetFunction(s->binary, name, &s->function);
   if (rc) {
@@ -201,17 +234,9 @@ extern "C" int tl_jetty_load(State* s, const void* bin, size_t size, const char*
 
 extern "C" int tl_jetty_launch(State* s, const uint64_t* offsets, const uint64_t* sizes, size_t count) {
   TRY(check_device(*s));
-  if (!s->function || s->remote_count || !count || count > kMaxParams) return -1;
-  Launch launch{reinterpret_cast<uint64_t>(s->table), s->rank, s->world, {}};
+  if (!s->function || s->remote_count) return -1;
   std::array<uint64_t, kMaxParams + 1> args{};
-  for (size_t i = 0; i < count; ++i) {
-    if (offsets[i] % 64 || !in_range(*s, offsets[i], sizes[i])) return -1;
-    const auto local = reinterpret_cast<uint64_t>(s->local) + offsets[i];
-    launch.windows[i] = {local, reinterpret_cast<uint64_t>(s->remote) + offsets[i], sizes[i]};
-    args[i] = local;
-  }
-  TRY(aclrtMemcpy(s->record, sizeof(launch), &launch, sizeof(launch), ACL_MEMCPY_HOST_TO_DEVICE));
-  args[count] = reinterpret_cast<uint64_t>(s->record);
+  TRY(write_record(*s, offsets, sizes, count, args.data()));
   return report("aclrtLaunchKernelWithHostArgs",
       aclrtLaunchKernelWithHostArgs(s->function, 1, s->stream, nullptr,
                                   args.data(), (count + 1) * sizeof(uint64_t), nullptr, 0));
@@ -223,23 +248,16 @@ extern "C" int tl_jetty_bind_pair(State* s, const uint64_t* offsets, const uint6
     const uint64_t* local_offsets, const uint64_t* local_sizes, size_t count_local) {
   TRY(check_device(*s));
   if (!s->function || s->remote_count || s->local_binary || !image || !size || !symbol ||
-      !blocks || blocks > 64 || !count || count > kMaxParams || !count_local ||
-      count_local > kMaxParams || !offsets || !sizes || !local_offsets || !local_sizes) return -1;
+      !blocks || blocks > 64 || !count_local || count_local > kMaxParams ||
+      !local_offsets || !local_sizes) return -1;
   const auto base = reinterpret_cast<uint64_t>(s->local);
-  Launch launch{reinterpret_cast<uint64_t>(s->table), s->rank, s->world, {}};
-  for (size_t i = 0; i < count; ++i) {
-    if (offsets[i] % 64 || !in_range(*s, offsets[i], sizes[i])) return -1;
-    s->bound_remote[i] = base + offsets[i];
-    launch.windows[i] = {s->bound_remote[i], reinterpret_cast<uint64_t>(s->remote) + offsets[i], sizes[i]};
-  }
+  TRY(write_record(*s, offsets, sizes, count, s->bound_remote.data()));
   for (size_t i = 0; i < count_local; ++i) {
     if (local_offsets[i] % 64 || !in_range(*s, local_offsets[i], local_sizes[i])) return -1;
     s->bound_local[i] = base + local_offsets[i];
   }
   TRY(aclrtBinaryLoadFromData(image, size, nullptr, &s->local_binary));
   TRY(aclrtBinaryGetFunction(s->local_binary, symbol, &s->local_function));
-  TRY(aclrtMemcpy(s->record, sizeof(launch), &launch, sizeof(launch), ACL_MEMCPY_HOST_TO_DEVICE));
-  s->bound_remote[count] = reinterpret_cast<uint64_t>(s->record);
   s->remote_count = count;
   s->local_count = count_local;
   s->local_blocks = blocks;

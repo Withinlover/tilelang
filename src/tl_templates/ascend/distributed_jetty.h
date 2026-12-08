@@ -30,6 +30,7 @@ class Context {
 public:
   __aicore__ explicit Context(__gm__ const Launch *launch) : launch_(launch) {
     Require((WorldSize() == 2 || WorldSize() == 4 || WorldSize() == 8) && Rank() >= 0 && Rank() < WorldSize() &&
+            OutboundPeer() >= 0 && OutboundPeer() < WorldSize() && OutboundPeer() != Rank() &&
             launch_->jetty_table != 0);
     pipe_.InitBuffer(peer_buf_, sizeof(AscendC::HcommJettyPeerInfo));
     pipe_.InitBuffer(jetty_buf_, sizeof(AscendC::HcommJettyInfo));
@@ -38,7 +39,7 @@ public:
 
   __aicore__ int32_t Rank() const { return launch_->rank; }
   __aicore__ int32_t WorldSize() const { return launch_->world; }
-  __aicore__ int32_t OutboundPeer() const { return (Rank() + 1) % WorldSize(); }
+  __aicore__ int32_t OutboundPeer() const { return launch_->outbound_peer; }
 
   __aicore__ Work EnqueueWrite(Region src, Remote dst) {
     CheckTransfer(src, dst.region);

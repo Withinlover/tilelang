@@ -17,10 +17,18 @@ class FakeNative:
         self.calls.append(call)
         return 0
 
-    def open(self, rank, root, length, size, out):
+    def open_world(self, rank, world, root, length, size, out):
+        assert 0 <= rank < world
         out._obj.value = 7
         self.record("open")
         return self.open_status
+
+    def prepare_channels(self, handle, outgoing, incoming):
+        self.routes = (outgoing, incoming)
+        return self.record("prepare")
+
+    def connect_channels(self, handle):
+        return self.record("connect")
 
     def close(self, handle):
         return self.record("close")
@@ -79,7 +87,7 @@ def test_public_ctp_lifecycle(configure, tmp_path):
     dist.wait(first)
     dist.launch(kernel, signal, data)
     dist.finalize()  # Drains before native context teardown.
-    assert configure.calls == ["open", "copy", "copy", "load", "launch", "sync", "launch", "sync", "close"]
+    assert configure.calls == ["open", "copy", "copy", "prepare", "connect", "load", "launch", "sync", "launch", "sync", "close"]
     with pytest.raises(ValueError, match="another"):
         dist.wait(first)
     with pytest.raises(RuntimeError, match="closed"):
@@ -134,7 +142,7 @@ def test_explicit_context(configure, tmp_path):
     kernel = dist.JettyKernel(elf, (((1,), "uint64"), ((16,), "int32")))
     dist.wait(dist.launch(kernel, signal, data, ctx=ctx))
     dist.finalize(ctx=ctx)
-    assert configure.calls == ["open", "load", "launch", "sync", "close"]
+    assert configure.calls == ["open", "prepare", "connect", "load", "launch", "sync", "close"]
 
 
 def test_local_failure_blocks_both_ranks_before_binary_load(monkeypatch, tmp_path):
@@ -154,10 +162,8 @@ def test_local_failure_blocks_both_ranks_before_binary_load(monkeypatch, tmp_pat
         barrier.wait()
         return snapshot
 
-    def load_native(self):
-        self.native = natives[self.rank]
-
-    monkeypatch.setattr(_jetty._JettyWorld, "_load_native", load_native)
+    adapters = iter(natives)
+    monkeypatch.setattr(_jetty, "_Native", lambda _: next(adapters))
     elf = tmp_path / "test.aibin"
     elf.write_bytes(b"fixture")
     kernel = dist.JettyKernel(elf, (((16,), "int32"),))
@@ -184,13 +190,11 @@ def test_default_adapter_and_in_memory_launch(configure):
         dist.wait(dist.launch(kernel, buf, ctx=ctx))
     finally:
         dist.finalize(ctx=ctx)
-    assert configure.calls == ["open", "load", "launch", "sync", "close"]
+    assert configure.calls == ["open", "prepare", "connect", "load", "launch", "sync", "close"]
 
 
 @pytest.mark.parametrize("drain_status", [0, 9])
 def test_jetty_pair_keeps_pending_work_after_partial_submit(configure, drain_status):
-    from types import SimpleNamespace
-
     def bind(*args):
         return configure.record("bind-pair")
 
@@ -202,7 +206,8 @@ def test_jetty_pair_keeps_pending_work_after_partial_submit(configure, drain_sta
         configure.record("sync")
         return drain_status
 
-    configure.lib = SimpleNamespace(tl_jetty_bind_pair=bind, tl_jetty_launch_pair=submit)
+    configure.bind_pair = bind
+    configure.launch_pair = submit
     configure.sync = sync
     ctx = dist.init(config=config())
     win = dist.alloc_window((8,), "int32", ctx=ctx)
@@ -220,70 +225,70 @@ def test_jetty_pair_keeps_pending_work_after_partial_submit(configure, drain_sta
         assert "close" not in configure.calls and ctx.work is not None
         configure.sync = lambda *args: configure.record("retry-sync")
     dist.finalize(ctx=ctx)
-    expected = ["open", "load", "bind-pair", "comm-submitted", "sync"]
+    expected = ["open", "prepare", "connect", "load", "bind-pair", "comm-submitted", "sync"]
     if drain_status:
         expected.append("retry-sync")
     assert configure.calls == [*expected, "close"]
 
 
-def test_eight_ranks_use_opt_in_ring_policy(configure):
-    from types import SimpleNamespace
-
-    def open_world(rank, world, root, length, size, out):
-        assert (rank, world) == (7, 8)
-        out._obj.value = 7
-        return configure.record("open-world")
-
-    configure.lib = SimpleNamespace(tl_jetty_open_world=open_world)
+def test_legacy_queue_policy_opens_without_channels(configure):
     dist.configure_hccl(rank=7, world_size=8, root_info=bytes(dist.ROOT_INFO_BYTES))
 
     def gather(tag, value):
         return (value,) * 8
 
-    with pytest.raises(ValueError, match="requires 2 ranks"):
-        dist.init(config=config(gather))
     ctx = dist.init(config=dist.InitConfig("ubc_ctp", "hccl_comm", "ring_next", "test.so", gather))
     assert (ctx.rank, ctx.size) == (7, 8)
     dist.finalize(ctx=ctx)
-    assert configure.calls == ["open-world", "close"]
+    assert configure.calls == ["open", "close"]
 
 
-def test_compile_for_live_ring(configure, monkeypatch):
+def test_compile_and_bind_for_live_domain(configure, monkeypatch):
+    import pickle
     import runpy
     from pathlib import Path
-    from types import SimpleNamespace
 
     from tilelang.ascend import language as T
     from tilelang.ascend.distributed import codegen
+    from tilelang.ascend.transform.distributed_jetty import resolve_jetty_peers
 
     example = Path(__file__).resolve().parents[3] / "examples/ascend/p0_communication/jetty_bf16_combine.py"
     transfer = runpy.run_path(str(example))["transfer"]
 
+    sources = []
+
     def compile_image(artifact, *, experimental_jetty):
-        assert experimental_jetty and "((tl_p0_context.Rank() + 1) & 3)" in artifact.source
+        assert experimental_jetty
+        sources.append(artifact.source)
         return b"test-image"
 
-    def open_world(rank, world, *args):
-        assert (rank, world) == (0, 4)
-        args[-1]._obj.value = 7
-        return configure.record("open-world")
-
-    configure.lib = SimpleNamespace(tl_jetty_open_world=open_world)
     monkeypatch.setattr(codegen, "compile_device", compile_image)
     dist.configure_hccl(rank=0, world_size=4, root_info=bytes(dist.ROOT_INFO_BYTES))
-    cfg = dist.InitConfig("ubc_ctp", "hccl_comm", "ring_next", rendezvous=lambda _, v: [v] * 4)
+    cfg = config(lambda _, v: [v] * 4)
     ctx = dist.init(config=cfg)
     try:
         image = dist.compile_kernel(transfer(False), ctx=ctx, experimental=True)
-        assert image.world_size == 4
+        assert image.world_size is None and "tl_p0_context.WorldSize()" in sources[-1]
+        image = pickle.loads(pickle.dumps(image))  # Rank 0 shares the compiled image.
+        fixed = dist.compile_kernel(transfer(False), ctx=ctx, experimental=True, specialize_world_size=True)
+        assert fixed.world_size == 4 and "tl_p0_context.WorldSize()" not in sources[-1]
 
         @T.prim_func
-        def wrong_peer(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
+        def reverse_ring(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
             with T.Kernel(1):
-                T.wait(T.get(T.remote(A[:], peer=(T.rank() + 1) % 2), B[:]))
+                T.wait(T.get(T.remote(A[:], peer=(T.rank() + T.world_size() - 1) % T.world_size()), B[:]))
 
-        with pytest.raises(ValueError, match="successor.*rank 1"):
-            dist.compile_kernel(wrong_peer, ctx=ctx, experimental=True)
+        other = dist.compile_kernel(reverse_ring, ctx=ctx, experimental=True)
+        pair = dist.compile_kernel(transfer(False, "pair"), ctx=ctx, experimental=True)
+        assert resolve_jetty_peers(image.peers, 4) == (1, 2, 3, 0)
+        assert resolve_jetty_peers(pair.peers, 4) == (1, 0, 3, 2)
+        with pytest.raises(ValueError, match="one outgoing"):
+            resolve_jetty_peers(image.peers + other.peers, 4)
+
+        args = [dist.alloc_window(shape, dtype, ctx=ctx) for shape, dtype in other.windows]
+        assert configure.calls == ["open"]
+        dist.wait(dist.launch(other, *args, ctx=ctx))
+        assert configure.routes == (3, 1)
     finally:
         dist.finalize(ctx=ctx)
 
@@ -292,7 +297,23 @@ def test_compile_for_live_ring(configure, monkeypatch):
     try:
         args = [dist.alloc_window(shape, dtype, ctx=ctx) for shape, dtype in image.windows]
         with pytest.raises(ValueError, match="does not match context"):
-            dist.launch(image, *args, ctx=ctx)
-        assert "load" not in configure.calls and "launch" not in configure.calls
+            dist.launch(fixed, *args, ctx=ctx)
+        assert configure.calls[-1] == "open"
+        dist.wait(dist.launch(image, *args, ctx=ctx))
+    finally:
+        dist.finalize(ctx=ctx)
+
+
+def test_channel_preflight_failure_prevents_acquire(configure):
+    def gather(tag, value):
+        return (value, "missing link") if tag == "prepare-channels" else (value, value)
+
+    ctx = dist.init(config=config(gather))
+    try:
+        win = dist.alloc_window((8,), "int32", ctx=ctx)
+        image = dist.JettyKernel(b"fake", (((8,), "int32"),))
+        with pytest.raises(RuntimeError, match="missing link"):
+            dist.launch(image, win, ctx=ctx)
+        assert configure.calls == ["open", "prepare"]
     finally:
         dist.finalize(ctx=ctx)

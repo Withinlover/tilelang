@@ -125,12 +125,14 @@ def init_mesh(devices, mesh_shape, *, library=None):
         return _init_mesh(devices, mesh_shape, library=library)
 
 
-def compile_kernel(func, *, ctx, experimental=False):
-    """Compile a PrimFunc locally for an initialized communication domain."""
+def compile_kernel(func, *, ctx, experimental=False, specialize_world_size=False):
+    """Compile locally. Jetty reads the domain size at launch unless explicitly specialized."""
     from ._jetty import _compile_jetty
     from ._mesh import _compile_mesh
 
     if isinstance(ctx, MeshContext):
+        if specialize_world_size:
+            raise ValueError("Mesh geometry is already static in the PrimFunc")
         if experimental:
             raise ValueError("experimental is only supported for Jetty")
         return _compile_mesh(func, mesh=ctx)
@@ -139,7 +141,7 @@ def compile_kernel(func, *, ctx, experimental=False):
         if not isinstance(ctx, _JettyWorld) or ctx is not _world:
             raise ValueError("Expected an active Jetty or standalone mesh context")
         ctx.require()
-        world_size = ctx.size
+        world_size = ctx.size if specialize_world_size else None
     return _compile_jetty(func, experimental=experimental, world_size=world_size)
 
 
