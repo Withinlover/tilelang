@@ -26,13 +26,42 @@ With two healthy and low-occupancy logical NPU IDs (0 and 1 are examples):
 python examples/ascend/p0_communication/ag_gemm_2card.py --devices 0 1
 ```
 
-The script compiles the TileLang kernels into device binaries, initializes an
-owned UB_MEM mesh, checks a device-side peer copy, then launches
+The script initializes an owned UB_MEM mesh, compiles the TileLang kernels for
+that context, checks a device-side peer copy, then launches
 AllGather + GEMM and compares every rank output against a CPU reference.
 No C++ executable, per-operator Host library, or prebuilt AIBIN is required.
 The native adapter does not build or launch arbitrary Host code. The selected
 CANN runtime must match the SDK used to build TileLang; a compatible peer link
 and a successful HCCL channel initialization are still required.
+
+### Compile for an initialized communication domain
+
+`dist.compile_kernel(func, ctx=ctx)` takes a distributed PrimFunc. For example,
+the default BF16 Combine ring computes its peer as `(T.rank() + 1) % T.world_size()`.
+
+```python
+ctx = dist.init(config=cfg)  # after configure_hccl on each rank
+exchange = dist.compile_kernel(transfer(acquire=False), ctx=ctx, experimental=True)
+```
+
+Jetty reads `T.world_size()` at runtime by default. The same image can be
+bound in another supported domain when its window and peer requirements match.
+The Jetty adapter creates the communicator and registers memory at init.
+On first launch or pair preparation, it resolves the kernel's peer expressions,
+acquires the required channels, and records the outbound rank for the device.
+Each rank needs one outgoing peer and one incoming peer. All peer expressions
+must resolve to the same destination for a given rank and world size. The
+resolver does not use branch conditions to discard unreachable accesses.
+Rebuild both the Jetty Host library and device images for the updated launch ABI.
+Rank, device IDs, addresses and channel handles remain runtime values.
+
+Pass `specialize_world_size=True` to `dist.compile_kernel` to fold the Jetty
+domain size into the image. Only bind that image to domains of the same size.
+
+For standalone Mesh, use `mesh.shape` when constructing the PrimFunc. Its
+coordinates and buffer shapes are already static by the time compilation starts.
+Compilation is local. Coordinate failures before collective launch. The offline
+`compile_mesh` and `compile_jetty` entry points remain available.
 
 On a shared server, if HCCL reports that its default NPU listener (16666)
 is already bound, select process-local dynamic NPU ports. For example, the
@@ -101,7 +130,7 @@ Earlier AOT/legacy control kernels used by compiler regressions live under
 currently has [compiler tests](../../../testing/ascend/target/test_distributed_mc2.py),
 not a runnable collective Host example.
 
-### DeepEP-style fixed-route BF16 Combine (EP2 and EP8)
+### DeepEP-style fixed-route BF16 Combine (EP2, EP4 and EP8)
 
 Build TileLang once with the distributed Host adapter
 (`-DTILELANG_ASCEND_DISTRIBUTED_HOST=ON`) and use matching CANN/Jetty headers.
@@ -111,6 +140,9 @@ If the installed SDK does not include the Jetty device headers, set
 ```bash
 HCCL_NPU_SOCKET_PORT_RANGE=auto python examples/ascend/p0_communication/jetty_bf16_combine.py \
   --devices 2 3 --rounds 30
+
+HCCL_NPU_SOCKET_PORT_RANGE=auto python examples/ascend/p0_communication/jetty_bf16_combine.py \
+  --devices 0 1 2 3 --rounds 2
 
 HCCL_NPU_SOCKET_PORT_RANGE=auto python examples/ascend/p0_communication/jetty_bf16_combine.py \
   --devices 0 1 2 3 4 5 6 7 --rounds 8
@@ -123,11 +155,19 @@ an independent CPU reference. Use `--acquire` for the conservative full-window
 visibility control. The default DMA path is specific to this tested combination
 of hardware, stream ordering and GM-to-UB consumption.
 
-EP2 exchanges with the other rank. EP8 uses one communicator and one directed
-ring: rank r writes to rank (r+1)%8 and receives from rank (r-1)%8. The
-ordered device IDs define the ring; every neighboring pair needs a UBC_CTP
-link in both directions. All eight ranks participate in every round. It is
-not four separate EP2 groups and does not model all-to-all expert routing.
+The example uses one communicator for 2, 4, or 8 ranks in device-list order.
+The default `--pattern ring` sends to the next rank. With `--pattern pair`,
+adjacent ranks exchange with each other (`rank ^ 1`). Both patterns require
+bidirectional UBC_CTP links between communicating neighbors. Both use the
+same `per_peer` queue policy. The legacy `ring_next` spelling is an alias
+and does not select the communication pattern.
+
+For example, run pairs 0–1 and 2–3 in the same four-rank domain:
+
+```bash
+HCCL_NPU_SOCKET_PORT_RANGE=auto python examples/ascend/p0_communication/jetty_bf16_combine.py \
+  --devices 0 1 2 3 --pattern pair
+```
 
 This is Combine only, with 128 tokens/rank, hidden size 7168, one local plus
 one remote expert result per token, and a compact fixed layout. It does not

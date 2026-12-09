@@ -5,7 +5,7 @@ Explicit Jetty work enters target TIR directly, and is verified before
 automatic publication is inserted into the same physical queue.
 """
 
-from tvm import ir, tirx
+from tvm import arith, ir, tirx
 
 from .distributed_p0 import _op_name, _PREFIX
 
@@ -40,6 +40,62 @@ _HCOMM_EFFECTS = {
 _STAGED = set(_HCOMM_SUBMIT.values())
 _EXPLICIT_JETTY = _STAGED | {"jetty_commit_batch", "jetty_wait_transport", "jetty_release", "jetty_poll", "jetty_acquire"}
 _TARGET_JETTY = _EXPLICIT_JETTY | {"jetty_commit", "jetty_wait", "jetty_quiet", "jetty_read_signal"}
+
+
+def collect_jetty_peers(func: tirx.PrimFunc) -> tuple[tuple[str, bool], ...]:
+    """Keep symbolic peer expressions portable when an image is shared across ranks."""
+    analyzer = arith.Analyzer()
+    peers = set()
+    peer_ops = {_PREFIX + op for op in ("remote", "hcomm_quiet", "jetty_quiet")}
+
+    def collect(node):
+        if isinstance(node, tirx.Bind) and str(node.var.dtype) == "int32":
+            analyzer.bind(node.var, node.value)
+        name = _op_name(node)
+        if name in peer_ops:
+            peer = analyzer.simplify(node.args[-1])
+            peers.add((ir.save_json(peer), name.endswith("_quiet")))
+
+    tirx.stmt_functor.post_order_visit(func.body, collect)
+    return tuple(sorted(peers))
+
+
+def resolve_jetty_peers(peers, world_size: int) -> tuple[int, ...]:
+    """Resolve one static destination per rank for the single-SQ adapter."""
+    exprs = [(tirx.Evaluate(ir.load_json(encoded)), quiet) for encoded, quiet in peers]
+
+    def destination(rank):
+        def resolve(node):
+            name = _op_name(node)
+            if name == _PREFIX + "rank":
+                return tirx.const(rank, node.dtype)
+            if name == _PREFIX + "world_size":
+                return tirx.const(world_size, node.dtype)
+            # Rebuild XOR after substitution. Simplify leaves raw bitwise calls intact.
+            if name == "tirx.bitwise_xor":
+                return tirx.bitwise_xor(*(analyzer.simplify(arg) for arg in node.args))
+
+        analyzer = arith.Analyzer()
+        targets = set()
+        for expr, quiet in exprs:
+            bound = tirx.stmt_functor.ir_transform(expr, None, resolve, ["tirx.Call"])
+            peer = analyzer.simplify(bound.value)
+            if not isinstance(peer, tirx.IntImm):
+                raise ValueError(f"Jetty requires a static peer for rank {rank}, got {peer}")
+            target = int(peer)
+            if quiet and target == -1:
+                continue
+            if not 0 <= target < world_size or target == rank:
+                raise ValueError(f"Invalid remote peer {target} for rank {rank}")
+            targets.add(target)
+        if len(targets) != 1:
+            raise ValueError(f"Jetty requires one outgoing peer for rank {rank}, got {sorted(targets)}")
+        return targets.pop()
+
+    routes = tuple(destination(rank) for rank in range(world_size))
+    if len(set(routes)) != world_size:
+        raise ValueError(f"Jetty requires one incoming peer per rank, got routes {routes}")
+    return routes
 
 
 def _verify_stage(body, allowed, stage):

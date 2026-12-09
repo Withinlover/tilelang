@@ -68,14 +68,13 @@ def check_gemm(mesh, kernel):
 
 
 def run(devices, blocks=28):
-    ranks = len(devices)
     start = time.monotonic()
-    print(f"Compiling device kernels for logical IDs {devices}", flush=True)
-    copy = dist.compile_mesh(make_peer_copy(ranks))
-    gemm = dist.compile_mesh(make_ag_gemm_mesh(ranks=ranks, blocks=blocks))
-    print(f"Opening UB_MEM mesh after {time.monotonic() - start:.1f} s of device compilation", flush=True)
-    mesh = dist.init_mesh(devices, (ranks,))
+    mesh = dist.init_mesh(devices, (len(devices),))
     try:
+        (ranks,) = mesh.shape
+        copy = dist.compile_kernel(make_peer_copy(ranks), ctx=mesh)
+        gemm = dist.compile_kernel(make_ag_gemm_mesh(ranks=ranks, blocks=blocks), ctx=mesh)
+        print(f"Mesh and kernels ready after {time.monotonic() - start:.1f} s", flush=True)
         check_link(mesh, copy)
         check_gemm(mesh, gemm)
     finally:
