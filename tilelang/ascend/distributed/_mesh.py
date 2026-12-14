@@ -463,32 +463,16 @@ def finalize_mesh(mesh):
             _owner = None
 
 
-def compile_mesh(func, *, output=None):
-    """Compile a static Pull kernel and retain its original Python argument ABI."""
-    return _compile_mesh(func, output=output)
-
-
 def _check_blocks(blocks, mixed, limits):
     if any(blocks > (min(cube, vec // 2) if mixed else vec) for cube, vec in limits):
         raise ValueError("Compiled local block count exceeds mesh device capacity")
 
 
-def _compile_mesh(func, *, output=None, mesh=None):
+def compile_mesh(func, *, output=None):
+    """Compile a static Pull kernel and retain its original Python argument ABI."""
     from .codegen import compile_device, export_source
 
-    if mesh is not None:
-        with _owner_lock, mesh._lock:
-            if mesh is not _owner:
-                raise ValueError("Expected the active standalone mesh")
-            mesh._require()
-            shape, limits = mesh.shape, mesh._limits
-
     artifact = export_source(func, backend="aiv_ub_mem_mesh")
-    if mesh is not None:
-        # Mesh coordinates and buffer extents are already static in the PrimFunc.
-        if artifact.mesh_shape != shape:
-            raise ValueError(f"Kernel mesh {artifact.mesh_shape} does not match context mesh {shape}")
-        _check_blocks(artifact.blocks, artifact.mixed, limits)
     specs = []
     for p in func.params:
         if p not in func.buffer_map:
