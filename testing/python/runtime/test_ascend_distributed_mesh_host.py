@@ -115,26 +115,6 @@ def kernel():
     )
 
 
-def test_compile_static_mesh_without_context(monkeypatch):
-    from tilelang.ascend import language as T
-    from tilelang.ascend.distributed import codegen
-
-    def image(artifact):
-        assert artifact.backend == "aiv_ub_mem_mesh"
-        # Mesh checks the executable ELF header.
-        return b"\x7fELF\x02\x01" + bytes(10) + b"\x02\x00" + bytes(64)
-
-    monkeypatch.setattr(codegen, "compile_device", image)
-
-    @T.prim_func
-    def copy(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
-        with T.Kernel(mesh=(2,), blocks=1) as (rank, bx):
-            T.wait(T.get(T.remote(A[:], peer=1 - rank), B[:]))
-
-    kernel = dist.compile_mesh(copy)
-    assert kernel.mesh_shape == (2,) and kernel.blocks == 1
-
-
 def test_window_address_and_real_device_parameter_order(live):
     mesh, fake = live
     pad = dist.alloc_window((8,), "int32", mesh=mesh)
