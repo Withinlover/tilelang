@@ -296,7 +296,8 @@ class Mesh:
             spec = kernel
             if spec.mesh_shape != self.shape:
                 raise ValueError("Compiled mesh shape does not match runtime mesh")
-            _check_blocks(spec.blocks, kernel._mixed, self._limits)
+            if any(spec.blocks > (min(cube, vec // 2) if kernel._mixed else vec) for cube, vec in self._limits):
+                raise ValueError("Compiled local block count exceeds mesh device capacity")
             if len(args) != len(kernel._parameters):
                 raise ValueError("Wrong number of kernel arguments")
             bindings = {}
@@ -461,11 +462,6 @@ def finalize_mesh(mesh):
         mesh._finalize()
         if mesh is _owner:
             _owner = None
-
-
-def _check_blocks(blocks, mixed, limits):
-    if any(blocks > (min(cube, vec // 2) if mixed else vec) for cube, vec in limits):
-        raise ValueError("Compiled local block count exceeds mesh device capacity")
 
 
 def compile_mesh(func, *, output=None):
