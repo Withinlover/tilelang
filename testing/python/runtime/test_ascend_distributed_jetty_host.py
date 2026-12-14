@@ -245,7 +245,7 @@ def test_legacy_queue_policy_opens_without_channels(configure):
     assert configure.calls == ["open", "close"]
 
 
-def test_jetty_kernel_binds_rank_one_in_two_and_four_rank_domains(configure, monkeypatch):
+def test_jetty_kernel_reuse_across_domains(configure, monkeypatch):
     from tilelang.ascend import language as T
     from tilelang.ascend.distributed import codegen
 
