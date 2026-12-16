@@ -1,7 +1,7 @@
 """Ascend distributed Host API.
 
 Use bind for a framework-owned rank and init_mesh for a standalone
-multi-device process. Both consume the same compiled mesh artifacts.
+multi-device process. Both run the same kernels with explicit AIV communication.
 """
 
 from __future__ import annotations
@@ -11,6 +11,8 @@ from math import prod
 from threading import RLock
 from collections.abc import Callable
 
+from tilelang.jit.kernel import JITKernel
+
 from ._hccl import ROOT_INFO_BYTES, Hccl
 from ._mc2 import Mc2Config, Mc2Context, Mc2Run
 from ._mesh import Mesh as MeshContext
@@ -18,10 +20,8 @@ from ._mesh import (
     InitConfig,
     MeshBuffer,
     MeshWork,
-    compile_mesh,
     finalize_mesh,
     init_mesh as _init_mesh,
-    load_mesh,
     require_no_standalone_mesh,
 )
 from ._rank import BoundWindow, CommRW, RankContext, RankWork
@@ -41,9 +41,6 @@ __all__ = [
     "host",
     "wait",
     "init_mesh",
-    "compile_mesh",
-    "compile_kernel",
-    "load_mesh",
     "alloc_local",
     "launch",
 ]
@@ -182,21 +179,6 @@ def init_mesh(devices, mesh_shape, *, library=None, protocols=None, config=None)
         return _init_mesh(devices, mesh_shape, library=library, protocols=("ub_mem",) if protocols is None else protocols)
 
 
-def compile_kernel(func, *, ctx, strict=True):
-    """Compile a mesh kernel for a bound rank, standalone mesh or MC2 group."""
-    from ._mesh import _compile_mesh
-
-    if strict is not True:
-        raise NotImplementedError("Distributed compilation has no implicit protocol fallback")
-    if isinstance(ctx, Mc2Context):
-        with _lock:
-            return ctx.compile(func)
-    if isinstance(ctx, (MeshContext, RankContext)):
-        return _compile_mesh(func, mesh=ctx)
-
-    raise ValueError("Expected a bound rank, standalone mesh or MC2 context")
-
-
 def init(*, stream=None, mc2=None):
     """Bind a single logical world and an actual current-device stream."""
     global _world, _generation
@@ -300,7 +282,11 @@ def alloc_local(shape, dtype, *, mesh):
 
 
 def launch(kernel, *args, ctx=None, stream=None, mesh=None):
-    """Enqueue an AOT kernel on the selected Host backend."""
+    """Submit an AIV communication or MC2 kernel with this launch's communication resources."""
+    if isinstance(kernel, JITKernel):
+        if kernel.execution_backend != "distributed":
+            raise TypeError("dist.launch requires a distributed JIT kernel")
+        kernel = kernel.adapter.kernel
     if ctx is not None and mesh is not None:
         raise TypeError("Specify ctx or mesh, not both")
     if isinstance(ctx, RankContext):

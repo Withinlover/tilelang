@@ -1,4 +1,4 @@
-"""Bind MC2 AOT kernels to a framework-owned HCCL group.
+"""Bind MC2 JIT kernels to a framework-owned HCCL group.
 
 The group owns the rank mapping, engine service, tiling builder and launch
 stream. Raw communicator addresses do not supply those resources.
@@ -6,6 +6,7 @@ stream. Raw communicator addresses do not supply those resources.
 
 from dataclasses import dataclass
 from math import prod
+from weakref import WeakSet
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -22,7 +23,8 @@ class Mc2Config:
 
 @dataclass(frozen=True, eq=False)
 class Mc2Kernel:
-    ctx: object
+    """Device code and static communication requirements, independent of a session."""
+
     artifact: object
     binary: bytes
     params: tuple
@@ -50,6 +52,29 @@ class Mc2Run:
             raise self.error
 
 
+def _compile_mc2(func, jit_artifact):
+    from .codegen import compile_device
+
+    artifact = jit_artifact.communication
+    params = []
+    for key in func.params:
+        if key not in func.buffer_map:
+            raise TypeError("MC2 expects static GM tensors")
+        buf = func.buffer_map[key]
+        dims = tuple(int(n) for n in buf.shape)
+        if (
+            not dims
+            or min(dims) < 1
+            or int(buf.elem_offset)
+            or (buf.strides and tuple(map(int, buf.strides)) != tuple(prod(dims[i + 1 :]) for i in range(len(dims))))
+        ):
+            raise ValueError("MC2 expects compact, positive, zero-offset tensor parameters")
+        params.append((buf.name, dims, str(buf.dtype)))
+    if len(params) != len(artifact.device_params) or set(artifact.device_params) != {p[0] for p in params}:
+        raise ValueError("Cannot map MC2 arguments to the device ABI")
+    return Mc2Kernel(artifact, bytes(compile_device(artifact)), tuple(params))
+
+
 class Mc2Context:
     def __init__(self, config):
         self.config = config
@@ -63,42 +88,27 @@ class Mc2Context:
         self.session = bind(engine=config.engine)
         self.pending = []
         self.sequence = 0
+        self._validated = WeakSet()
 
     def require(self):
         if self.session is None:
             raise RuntimeError("MC2 context is closed")
 
-    def compile(self, func):
-        from .codegen import compile_device, export_source
-
-        self.require()
-        shape = tuple(int(v) for v in func.attrs.get("tl.distributed.mesh_shape", ())) if func.attrs else ()
-        if not shape or prod(shape) != self.size:
+    def _validate(self, artifact):
+        if artifact in self._validated:
+            return
+        if artifact.backend != "mc2_" + self.config.engine:
+            raise ValueError("MC2 kernel and group require the same engine")
+        if prod(artifact.mesh_shape) != self.size:
             raise ValueError("MC2 requires explicit mesh= matching the HCCL group size")
-        params = []
-        for key in func.params:
-            if key not in func.buffer_map:
-                raise TypeError("MC2 expects static GM tensors")
-            buf = func.buffer_map[key]
-            dims = tuple(int(n) for n in buf.shape)
-            if (
-                not dims
-                or min(dims) < 1
-                or int(buf.elem_offset)
-                or (buf.strides and tuple(map(int, buf.strides)) != tuple(prod(dims[i + 1 :]) for i in range(len(dims))))
-            ):
-                raise ValueError("MC2 expects compact, positive, zero-offset tensor parameters")
-            params.append((buf.name, dims, str(buf.dtype)))
-        artifact = export_source(func, backend="mc2_" + self.config.engine)
-        if len(params) != len(artifact.device_params) or set(artifact.device_params) != {p[0] for p in params}:
-            raise ValueError("Cannot map MC2 arguments to the device ABI")
         self.session.validate(artifact)
-        return Mc2Kernel(self, artifact, bytes(compile_device(artifact)), tuple(params))
+        self._validated.add(artifact)
 
     def launch(self, kernel, args):
         self.require()
-        if not isinstance(kernel, Mc2Kernel) or kernel.ctx is not self:
-            raise ValueError("Expected an MC2 kernel compiled for this context")
+        if not isinstance(kernel, Mc2Kernel):
+            raise TypeError("Expected an MC2 kernel")
+        self._validate(kernel.artifact)
         if len(args) != len(kernel.params):
             raise ValueError("Wrong MC2 argument count")
         buffers = {}

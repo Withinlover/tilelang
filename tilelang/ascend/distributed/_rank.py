@@ -1,4 +1,4 @@
-"""Rank-local AOT launches with borrowed framework resources."""
+"""Rank-local JIT launches with borrowed framework resources."""
 
 from __future__ import annotations
 
@@ -176,7 +176,7 @@ class RankContext:
             return window
 
     def _arguments(self, kernel, args):
-        if not isinstance(kernel, m.MeshKernel) or kernel.mesh_shape != self.shape:
+        if not isinstance(kernel, m.AivCommKernel) or kernel.mesh_shape != self.shape:
             raise ValueError("Expected a kernel matching the bound mesh")
         if not set(kernel.protocols).issubset(self.protocols):
             raise ValueError("Missing required CommRW binding")

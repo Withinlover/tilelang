@@ -753,7 +753,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   if (has_distributed_) {
     const auto mc2 = f->GetAttr<ffi::String>("tl.distributed.mc2");
     ICHECK(distributed_mesh_world_ >= 2)
-        << "Distributed mesh kernels require the explicit AscendC AOT exporter";
+        << "Distributed mesh kernels require execution_backend=\"distributed\"";
     ICHECK(v3 != static_cast<bool>(mc2)) << "Expected one mesh communication backend";
     ICHECK(mc2 || distributed_mesh_world_ <= 16)
         << "Mesh windows support at most 16 ranks";

@@ -1,11 +1,9 @@
-"""Standalone, single-process CANN Host runtime for AOT mesh kernels."""
+"""Standalone, single-process CANN Host runtime for distributed JIT kernels."""
 
 from __future__ import annotations
 
 import ctypes as C
-import hashlib
-import json
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from math import prod
 from pathlib import Path
 from threading import RLock
@@ -161,7 +159,9 @@ class MeshBuffer:
 
 
 @dataclass(frozen=True, eq=False)
-class MeshKernel:
+class AivCommKernel:
+    """Compiled kernel with explicit AIV communication over UB_MEM, UB_CTP or both."""
+
     symbol: str
     mesh_shape: tuple[int, ...]
     blocks: int
@@ -466,8 +466,8 @@ class Mesh:
     def _launch(self, kernel, args):
         with self._lock:
             self._require(idle=True)
-            if not isinstance(kernel, MeshKernel):
-                raise TypeError("Expected a kernel from dist.compile_mesh")
+            if not isinstance(kernel, AivCommKernel):
+                raise TypeError("Expected an AivCommKernel")
             spec = kernel
             if not set(kernel.protocols).issubset(self.protocols):
                 raise ValueError("Mesh missing required protocols")
@@ -652,39 +652,20 @@ def finalize_mesh(mesh):
             _owner = None
 
 
-def compile_mesh(func, *, output=None):
-    """Compile a static mesh kernel and retain its original Python argument ABI."""
-    return _compile_mesh(func, output=output)
-
-
 def _check_blocks(blocks, mixed, limits):
     if any(blocks > (min(cube, vec // 2) if mixed else vec) for cube, vec in limits):
         raise ValueError("Compiled local block count exceeds mesh device capacity")
 
 
-def _compile_mesh(func, *, output=None, mesh=None):
-    from .codegen import compile_device, export_source
+def _build_aiv_comm_kernel(func, jit_artifact):
+    """Build a kernel with explicit AIV communication in the original DSL argument order."""
+    from .codegen import compile_device
 
-    if mesh is not None:
-        with _owner_lock, mesh._lock:
-            if isinstance(mesh, Mesh) and mesh is not _owner:
-                raise ValueError("Expected the active standalone mesh")
-            mesh._require()
-            shape, limits = mesh.shape, mesh._limits
-
-    artifact = export_source(func, backend="aiv_ub_mem_mesh")
-    if mesh is not None:
-        if not set(artifact.protocols).issubset(mesh.protocols):
-            raise ValueError("Compiled kernel needs unavailable mesh protocols")
-        # Mesh coordinates and buffer extents are already static in the PrimFunc.
-        if artifact.mesh_shape != shape:
-            raise ValueError(f"Kernel mesh {artifact.mesh_shape} does not match context mesh {shape}")
-        _check_lanes(artifact, mesh)
-        _check_blocks(artifact.blocks, artifact.mixed, limits)
+    artifact = jit_artifact.communication
     specs = []
     for p in func.params:
         if p not in func.buffer_map:
-            raise ValueError("Only static buffer parameters are supported by mesh kernels")
+            raise ValueError("Only static buffer parameters are supported by AIV communication kernels")
         buf = func.buffer_map[p]
         name, dtype = buf.name, str(buf.dtype)
         try:
@@ -692,137 +673,34 @@ def _compile_mesh(func, *, output=None, mesh=None):
             strides = tuple(int(d) for d in buf.strides)
             offset = int(buf.elem_offset)
         except (TypeError, ValueError) as exc:
-            raise ValueError("Mesh compilation requires static shapes and strides") from exc
+            raise ValueError("AIV communication kernels require static shapes and strides") from exc
         if offset or (strides and strides != tuple(prod(shape[i + 1 :]) for i in range(len(shape)))):
-            raise ValueError("Mesh compilation requires zero-offset compact row-major buffers")
+            raise ValueError("AIV communication kernels require zero-offset compact row-major buffers")
         if not shape or min(shape) < 1 or dtype not in _DTYPES:
             raise ValueError("Expected a supported mesh dtype with positive static dimensions")
         specs.append((name, shape, dtype))
-    if len(specs) > _MAX or len(set(artifact.device_params)) != len(specs) or set(artifact.device_params) != {p[0] for p in specs}:
-        raise ValueError("Mesh compilation cannot map the original buffers to the device ABI")
-    remote = frozenset(artifact.device_params[i] for i in artifact.remote_params)
-    if not remote:
-        raise ValueError("Expected at least one compiler-identified remote buffer")
+    order = artifact.device_params
+    if not 1 <= len(specs) <= _MAX or len(order) != len(specs) or len(set(order)) != len(order) or set(order) != {p[0] for p in specs}:
+        raise ValueError("Cannot map the original buffers to the device ABI")
+    if not artifact.remote_params or not set(artifact.remote_params).issubset(artifact.window_params):
+        raise ValueError("Expected compiler-identified remote windows")
+    remote = frozenset(order[i] for i in artifact.remote_params)
     binary = bytes(compile_device(artifact))
-    kernel = _validate_kernel(
+    if len(binary) < 64 or binary[:6] != b"\x7fELF\x02\x01" or binary[16:18] != b"\x02\x00":
+        raise ValueError("Expected an executable little-endian AIBIN")
+    return AivCommKernel(
         artifact.symbol,
         artifact.mesh_shape,
         artifact.blocks,
-        artifact.device_params,
+        order,
         artifact.window_params,
         binary,
         tuple(specs),
         remote,
         artifact.mixed,
-    )
-    kernel = replace(
-        kernel,
         protocols=artifact.protocols,
         _plan=artifact.plan,
         _signals=artifact.signal_params,
         _zeros=artifact.zero_params,
         lanes=artifact.lanes,
     )
-    if output is not None:
-        path = Path(output)
-        path.write_bytes(binary)
-        path.with_suffix(path.suffix + ".json").write_text(
-            json.dumps(
-                {
-                    "version": 4 if "ub_ctp" in kernel.protocols and kernel.blocks > 1 else 3,
-                    "lanes": kernel.lanes,
-                    "protocols": kernel.protocols,
-                    "plan": kernel._plan,
-                    "signals": kernel._signals,
-                    "zeros": kernel._zeros,
-                    "backend": "aiv_ub_mem_mesh",
-                    "binary_sha256": hashlib.sha256(binary).hexdigest(),
-                    "symbol": kernel.symbol,
-                    "mesh_shape": kernel.mesh_shape,
-                    "blocks": kernel.blocks,
-                    "device_params": kernel.device_params,
-                    "region_params": kernel.region_params,
-                    "parameters": kernel._parameters,
-                    "remote": sorted(kernel._remote),
-                    "mixed": kernel._mixed,
-                },
-                indent=2,
-            )
-            + "\n"
-        )
-    return kernel
-
-
-def _validate_kernel(symbol, shape, blocks, order, regions, binary, params, remote, mixed):
-    if not isinstance(symbol, str) or not symbol.isidentifier():
-        raise ValueError("Invalid mesh kernel symbol")
-    size = prod(shape)
-    if type(size) is not int or not 2 <= size <= _MAX:
-        raise ValueError("Invalid mesh world size")
-    _geometry(range(size), shape)
-    if type(blocks) is not int or not 1 <= blocks <= 32 or type(mixed) is not bool:
-        raise ValueError("Invalid mesh launch geometry")
-    if not 1 <= len(params) <= _MAX:
-        raise ValueError("Invalid mesh parameter count")
-    names = set()
-    for name, dims, dtype in params:
-        if not isinstance(name, str) or name in names or dtype not in _DTYPES or not dims or any(type(d) is not int or d < 1 for d in dims):
-            raise ValueError("Invalid mesh parameter specification")
-        names.add(name)
-    if len(order) != len(params) or set(order) != names:
-        raise ValueError("Invalid mesh device parameter order")
-    if len(set(regions)) != len(regions) or any(type(i) is not int or not 0 <= i < len(order) for i in regions):
-        raise ValueError("Invalid mesh region index")
-    if not remote or not remote.issubset({order[i] for i in regions}):
-        raise ValueError("Invalid mesh remote parameter set")
-    if len(binary) < 64 or binary[:6] != b"\x7fELF\x02\x01" or binary[16:18] != b"\x02\x00":
-        raise ValueError("Expected an executable little-endian AIBIN")
-    return MeshKernel(symbol, shape, blocks, order, regions, binary, params, remote, mixed)
-
-
-def load_mesh(path):
-    """Load trusted output of compile_mesh; the digest checks pair consistency, not provenance."""
-    path = Path(path)
-    binary = path.read_bytes()
-    manifest = json.loads(path.with_suffix(path.suffix + ".json").read_text())
-    if not isinstance(manifest, dict) or manifest.get("version") not in (3, 4) or manifest.get("backend") != "aiv_ub_mem_mesh":
-        raise ValueError("Unsupported mesh artifact version or backend")
-    if hashlib.sha256(binary).hexdigest() != manifest.get("binary_sha256"):
-        raise ValueError("AIBIN and mesh manifest digest mismatch")
-    try:
-        kernel = _validate_kernel(
-            manifest["symbol"],
-            tuple(manifest["mesh_shape"]),
-            manifest["blocks"],
-            tuple(manifest["device_params"]),
-            tuple(manifest["region_params"]),
-            binary,
-            tuple((name, tuple(dims), dtype) for name, dims, dtype in manifest["parameters"]),
-            frozenset(manifest["remote"]),
-            manifest["mixed"],
-        )
-        paths, plan = tuple(manifest["protocols"]), tuple(manifest["plan"])
-        required = set()
-        if "pull" in plan:
-            required.add("ub_mem")
-        signals, zeros = tuple(manifest["signals"]), tuple(manifest["zeros"])
-        types = {name: dtype for name, _, dtype in kernel._parameters}
-        if set(signals) & set(zeros) or any(
-            type(i) is not int or i not in kernel.region_params or types[kernel.device_params[i]] != "uint64" for i in signals + zeros
-        ):
-            raise ValueError("Invalid signal window metadata")
-        if set(plan) - {"pull", "write", "read", "commit", "drain", "wait_until", "atomic_load"}:
-            raise ValueError("Unknown V3 operation in mesh plan")
-        if set(plan) - {"pull"}:
-            required.add("ub_ctp")
-        if not paths or set(paths) != required:
-            raise ValueError("Invalid mesh protocol metadata")
-        if "ub_ctp" in paths and kernel.blocks > 1 and manifest["version"] != 4:
-            raise ValueError("Multi-block CommRW requires a lane-aware manifest")
-        lanes = manifest["lanes"] if manifest["version"] == 4 else 1
-        if type(lanes) is not int or not 1 <= lanes <= kernel.blocks or (lanes > 1 and "ub_ctp" not in paths):
-            raise ValueError("Invalid CommRW lane count")
-        kernel = replace(kernel, protocols=paths, _plan=plan, _signals=signals, _zeros=zeros, lanes=lanes)
-        return kernel
-    except (KeyError, TypeError, OverflowError) as exc:
-        raise ValueError("Malformed mesh manifest") from exc
