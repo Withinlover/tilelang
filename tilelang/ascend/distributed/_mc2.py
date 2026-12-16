@@ -25,13 +25,13 @@ class Mc2Config:
 class Mc2Kernel:
     """Device code and static communication requirements, independent of a session."""
 
-    artifact: object
+    source: object
     binary: bytes
     params: tuple
 
 
 @dataclass(eq=False)
-class Mc2Run:
+class Mc2Work:
     ctx: object
     request: object
     keepalive: tuple
@@ -52,10 +52,9 @@ class Mc2Run:
             raise self.error
 
 
-def _compile_mc2(func, jit_artifact):
+def _build_mc2_kernel(func, source):
     from .codegen import compile_device
 
-    artifact = jit_artifact.communication
     params = []
     for key in func.params:
         if key not in func.buffer_map:
@@ -70,9 +69,9 @@ def _compile_mc2(func, jit_artifact):
         ):
             raise ValueError("MC2 expects compact, positive, zero-offset tensor parameters")
         params.append((buf.name, dims, str(buf.dtype)))
-    if len(params) != len(artifact.device_params) or set(artifact.device_params) != {p[0] for p in params}:
+    if len(params) != len(source.device_params) or set(source.device_params) != {p[0] for p in params}:
         raise ValueError("Cannot map MC2 arguments to the device ABI")
-    return Mc2Kernel(artifact, bytes(compile_device(artifact)), tuple(params))
+    return Mc2Kernel(source, bytes(compile_device(source)), tuple(params))
 
 
 class Mc2Context:
@@ -94,21 +93,21 @@ class Mc2Context:
         if self.session is None:
             raise RuntimeError("MC2 context is closed")
 
-    def _validate(self, artifact):
-        if artifact in self._validated:
+    def _validate(self, source):
+        if source in self._validated:
             return
-        if artifact.backend != "mc2_" + self.config.engine:
+        if source.backend != "mc2_" + self.config.engine:
             raise ValueError("MC2 kernel and group require the same engine")
-        if prod(artifact.mesh_shape) != self.size:
+        if prod(source.mesh_shape) != self.size:
             raise ValueError("MC2 requires explicit mesh= matching the HCCL group size")
-        self.session.validate(artifact)
-        self._validated.add(artifact)
+        self.session.validate(source)
+        self._validated.add(source)
 
     def launch(self, kernel, args):
         self.require()
         if not isinstance(kernel, Mc2Kernel):
             raise TypeError("Expected an MC2 kernel")
-        self._validate(kernel.artifact)
+        self._validate(kernel.source)
         if len(args) != len(kernel.params):
             raise ValueError("Wrong MC2 argument count")
         buffers = {}
@@ -128,22 +127,22 @@ class Mc2Context:
                 raise ValueError("MC2 buffers must be valid, naturally aligned and disjoint")
             spans.append((start, end))
             buffers[name] = t
-        ordered = tuple(buffers[name] for name in kernel.artifact.device_params)
+        ordered = tuple(buffers[name] for name in kernel.source.device_params)
         # The framework matches the collective sequence across ranks, checks
         # dynamic tables, and retains its tiling, windows and workspace until wait.
-        request = self.session.launch(kernel.artifact, kernel.binary, ordered, sequence=self.sequence)
+        request = self.session.launch(kernel.source, kernel.binary, ordered, sequence=self.sequence)
         self.sequence += 1
-        run = Mc2Run(self, request, (kernel, args))
-        self.pending.append(run)
-        return run
+        work = Mc2Work(self, request, (kernel, args))
+        self.pending.append(work)
+        return work
 
     def close(self):
         self.require()
         error = None
         try:
-            for run in tuple(self.pending):
+            for work in tuple(self.pending):
                 try:
-                    run.wait()
+                    work.wait()
                 except Exception as exc:
                     error = error or exc
             self.session.close()

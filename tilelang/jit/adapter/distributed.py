@@ -3,7 +3,7 @@
 from functools import partial
 
 from tilelang.ascend import distributed as dist
-from tilelang.ascend.distributed._mc2 import _compile_mc2
+from tilelang.ascend.distributed._mc2 import _build_mc2_kernel
 from tilelang.ascend.distributed._mesh import _build_aiv_comm_kernel
 from tilelang.ascend.distributed.codegen import DistributedArtifact, lower_distributed
 from tilelang.contrib.bisheng import get_target_npu_arch
@@ -28,15 +28,16 @@ class DistributedKernelAdapter(BaseKernelAdapter):
     """Retain the unbound image. Both runtimes already accept DSL argument order."""
 
     def __init__(self, func, artifact: DistributedArtifact):
-        self._source = artifact.kernel_source
-        if artifact.communication.backend == "aiv_comm":
-            self.kernel = _build_aiv_comm_kernel(func, artifact)
+        self._kernel_source = artifact.kernel_source
+        source = artifact.communication
+        if source.backend == "aiv_comm":
+            self.kernel = _build_aiv_comm_kernel(func, source)
         else:
-            self.kernel = _compile_mc2(func, artifact)
+            self.kernel = _build_mc2_kernel(func, source)
         super().__init__(None, artifact.params, None)
 
     def get_kernel_source(self, kernel_only=True):
-        return self._source
+        return self._kernel_source
 
     def _convert_torch_func(self):
         return partial(dist.launch, self.kernel)

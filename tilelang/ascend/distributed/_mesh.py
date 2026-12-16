@@ -136,7 +136,7 @@ class _Native:
 class MeshBuffer:
     """Rank-ordered device allocations. No borrowed tensor outlives the mesh."""
 
-    _mesh: Mesh
+    _mesh: MeshContext
     shape: tuple[int, ...]
     dtype: str
     _pointers: tuple[int, ...]
@@ -166,7 +166,7 @@ class AivCommKernel:
     mesh_shape: tuple[int, ...]
     blocks: int
     device_params: tuple[str, ...]
-    region_params: tuple[int, ...]
+    window_params: tuple[int, ...]
     _binary: bytes = field(repr=False)
     # (name, shape, dtype) triples in original DSL parameter order.
     _parameters: tuple
@@ -194,7 +194,7 @@ class AivCommKernel:
 
 @dataclass(eq=False)
 class MeshWork:
-    _mesh: Mesh
+    _mesh: MeshContext
     _done: bool = False
     _error: Exception | None = None
 
@@ -278,7 +278,7 @@ def _submit_rank(native, fn, blocks, stream, pointers, record):
     native.submit(fn, blocks, stream, None, values, C.sizeof(values), None, 0)
 
 
-class Mesh:
+class MeshContext:
     """One standalone ACL process, ordered devices and one private stream per rank."""
 
     def __init__(self, devices, mesh_shape, native):
@@ -468,13 +468,12 @@ class Mesh:
             self._require(idle=True)
             if not isinstance(kernel, AivCommKernel):
                 raise TypeError("Expected an AivCommKernel")
-            spec = kernel
             if not set(kernel.protocols).issubset(self.protocols):
                 raise ValueError("Mesh missing required protocols")
-            if spec.mesh_shape != self.shape:
+            if kernel.mesh_shape != self.shape:
                 raise ValueError("Compiled mesh shape does not match runtime mesh")
             _check_lanes(kernel, self)
-            _check_blocks(spec.blocks, kernel._mixed, self._limits)
+            _check_blocks(kernel.blocks, kernel._mixed, self._limits)
             if len(args) != len(kernel._parameters):
                 raise ValueError("Wrong number of kernel arguments")
             bindings = {}
@@ -489,12 +488,12 @@ class Mesh:
             if len(set(args)) != len(args):
                 raise ValueError("Aliased arguments are not supported by the mesh launcher")
             size = len(self.devices)
-            order = tuple(bindings[name] for name in spec.device_params)
-            if "ub_ctp" in kernel.protocols and any(order[i]._offset is None for i in spec.region_params):
+            order = tuple(bindings[name] for name in kernel.device_params)
+            if "ub_ctp" in kernel.protocols and any(order[i]._offset is None for i in kernel.window_params):
                 raise ValueError("CTP communication regions require registered windows")
-            if any(not order[i]._signal for i in spec._signals):
+            if any(not order[i]._signal for i in kernel._signals):
                 raise ValueError("Window waits, samples and notifications require dist.alloc_signal")
-            if any(order[i]._signal for i in spec._zeros):
+            if any(order[i]._signal for i in kernel._zeros):
                 raise ValueError("Zero is reserved for signal initialization. Use dist.alloc_window for control values")
             work = MeshWork(self)
             try:
@@ -502,18 +501,18 @@ class Mesh:
                 for rank, (dev, _) in enumerate(self._streams):
                     self._n.device(dev)
                     regions = []
-                    for i in spec.region_params:
+                    for i in kernel.window_params:
                         buf = order[i]
                         mapped = ()
-                        if spec.device_params[i] in kernel._remote:
+                        if kernel.device_params[i] in kernel._remote:
                             mapped = tuple(base + buf._offset for base in self._windows[rank][2])
                         regions.append((i, buf._pointers[rank], buf.nbytes, mapped, buf._signal))
-                    _write_rank_record(self._n, self._records[rank], spec, rank, size, regions)
+                    _write_rank_record(self._n, self._records[rank], kernel, rank, size, regions)
                 self._work = work
                 for rank, (dev, stream) in enumerate(self._streams):
                     self._n.device(dev)
                     pointers = tuple(b._pointers[rank] for b in order)
-                    _submit_rank(self._n, fns[rank], spec.blocks, stream, pointers, self._records[rank])
+                    _submit_rank(self._n, fns[rank], kernel.blocks, stream, pointers, self._records[rank])
             except Exception as exc:
                 self._poisoned = True
                 work._error = exc
@@ -622,33 +621,33 @@ def init_mesh(devices, mesh_shape, *, library=None, protocols=("ub_mem",), lanes
         protocols = tuple(protocols)
         if not protocols or not set(protocols) <= {"ub_mem", "ub_ctp"}:
             raise ValueError("Expected ub_mem and/or ub_ctp")
-        mesh = Mesh(devices, shape, _Native(library))
-        mesh.protocols = protocols
-        mesh.lanes = lanes
-        mesh._arena_bytes = arena_bytes
-        mesh._timeout_ms = timeout_ms
-        _owner = mesh
+        ctx = MeshContext(devices, shape, _Native(library))
+        ctx.protocols = protocols
+        ctx.lanes = lanes
+        ctx._arena_bytes = arena_bytes
+        ctx._timeout_ms = timeout_ms
+        _owner = ctx
         try:
-            mesh._start()
+            ctx._start()
         except Exception:
             try:
-                mesh._finalize()
+                ctx._finalize()
             except Exception as cleanup:
                 raise RuntimeError("Mesh initialization and cleanup failed; restart this process") from cleanup
             _owner = None
             raise
-        return mesh
+        return ctx
 
 
-def finalize_mesh(mesh):
+def finalize_mesh(ctx):
     global _owner
     with _owner_lock:
-        if not isinstance(mesh, Mesh):
-            raise TypeError("Expected a mesh from dist.init_mesh")
-        if mesh is not _owner and not mesh._closed:
+        if not isinstance(ctx, MeshContext):
+            raise TypeError("Expected a MeshContext from dist.init_mesh")
+        if ctx is not _owner and not ctx._closed:
             raise ValueError("Mesh is not owned by this runtime")
-        mesh._finalize()
-        if mesh is _owner:
+        ctx._finalize()
+        if ctx is _owner:
             _owner = None
 
 
@@ -657,11 +656,10 @@ def _check_blocks(blocks, mixed, limits):
         raise ValueError("Compiled local block count exceeds mesh device capacity")
 
 
-def _build_aiv_comm_kernel(func, jit_artifact):
+def _build_aiv_comm_kernel(func, source):
     """Build a kernel with explicit AIV communication in the original DSL argument order."""
     from .codegen import compile_device
 
-    artifact = jit_artifact.communication
     specs = []
     for p in func.params:
         if p not in func.buffer_map:
@@ -679,28 +677,28 @@ def _build_aiv_comm_kernel(func, jit_artifact):
         if not shape or min(shape) < 1 or dtype not in _DTYPES:
             raise ValueError("Expected a supported mesh dtype with positive static dimensions")
         specs.append((name, shape, dtype))
-    order = artifact.device_params
+    order = source.device_params
     if not 1 <= len(specs) <= _MAX or len(order) != len(specs) or len(set(order)) != len(order) or set(order) != {p[0] for p in specs}:
         raise ValueError("Cannot map the original buffers to the device ABI")
-    if not artifact.remote_params or not set(artifact.remote_params).issubset(artifact.window_params):
+    if not source.remote_params or not set(source.remote_params).issubset(source.window_params):
         raise ValueError("Expected compiler-identified remote windows")
-    remote = frozenset(order[i] for i in artifact.remote_params)
-    binary = bytes(compile_device(artifact))
+    remote = frozenset(order[i] for i in source.remote_params)
+    binary = bytes(compile_device(source))
     if len(binary) < 64 or binary[:6] != b"\x7fELF\x02\x01" or binary[16:18] != b"\x02\x00":
         raise ValueError("Expected an executable little-endian AIBIN")
     return AivCommKernel(
-        artifact.symbol,
-        artifact.mesh_shape,
-        artifact.blocks,
+        source.symbol,
+        source.mesh_shape,
+        source.blocks,
         order,
-        artifact.window_params,
+        source.window_params,
         binary,
         tuple(specs),
         remote,
-        artifact.mixed,
-        protocols=artifact.protocols,
-        _plan=artifact.plan,
-        _signals=artifact.signal_params,
-        _zeros=artifact.zero_params,
-        lanes=artifact.lanes,
+        source.mixed,
+        protocols=source.protocols,
+        _plan=source.plan,
+        _signals=source.signal_params,
+        _zeros=source.zero_params,
+        lanes=source.lanes,
     )

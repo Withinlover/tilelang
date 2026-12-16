@@ -14,11 +14,11 @@ from collections.abc import Callable
 from tilelang.jit.kernel import JITKernel
 
 from ._hccl import ROOT_INFO_BYTES, Hccl
-from ._mc2 import Mc2Config, Mc2Context, Mc2Run
-from ._mesh import Mesh as MeshContext
+from ._mc2 import Mc2Config, Mc2Context, Mc2Work
 from ._mesh import (
     InitConfig,
     MeshBuffer,
+    MeshContext,
     MeshWork,
     finalize_mesh,
     init_mesh as _init_mesh,
@@ -46,7 +46,7 @@ __all__ = [
 ]
 
 _lock = RLock()
-_launch = None
+_hccl_config = None
 _world = None
 _generation = 0
 _bindings = set()
@@ -84,7 +84,7 @@ def bind_window(ctx, tensor, *, peer_ptrs=None, signal=False, owner=None):
 
 
 @dataclass(frozen=True)
-class _Launch:
+class _HcclConfig:
     rank: int
     size: int
     root_info: bytes | None
@@ -123,7 +123,7 @@ def configure_hccl(*, rank, world_size, tensor_from_address=None, root_info=None
     All tensor aliases become invalid on close/finalize. An explicit stream
     must refer to the current device (as must current_stream's result).
     """
-    global _launch
+    global _hccl_config
     with _lock:
         if _world is not None:
             raise RuntimeError("Cannot reconfigure an active world")
@@ -139,7 +139,7 @@ def configure_hccl(*, rank, world_size, tensor_from_address=None, root_info=None
             current_stream is not None and not callable(current_stream)
         ):
             raise TypeError("Launcher stream provider and tensor importer must be callable")
-        _launch = _Launch(rank, world_size, root_info, communicator, tensor_from_address, current_stream)
+        _hccl_config = _HcclConfig(rank, world_size, root_info, communicator, tensor_from_address, current_stream)
 
 
 def _stream_handle(stream):
@@ -193,24 +193,24 @@ def init(*, stream=None, mc2=None):
             return _world
         if _bindings:
             raise RuntimeError("Finalize bound ranks before initializing a HCCL world")
-        if _launch is None:
+        if _hccl_config is None:
             raise RuntimeError("The launcher must call dist.configure_hccl before dist.init")
-        if _launch.tensor_from_address is None:
+        if _hccl_config.tensor_from_address is None:
             raise ValueError("Single-rank HCCL initialization requires a tensor importer")
         native = Hccl()
         device = native.device()
         if stream is None:
-            if _launch.current_stream is None:
+            if _hccl_config.current_stream is None:
                 import torch_npu
 
                 stream = torch_npu.npu.current_stream()
             else:
-                stream = _launch.current_stream()
+                stream = _hccl_config.current_stream()
         _stream_on_device(stream, device)
-        owned = _launch.communicator is None
-        comm = native.init(_launch.rank, _launch.size, _launch.root_info) if owned else _launch.communicator
+        owned = _hccl_config.communicator is None
+        comm = native.init(_hccl_config.rank, _hccl_config.size, _hccl_config.root_info) if owned else _hccl_config.communicator
         try:
-            if native.identity(comm) != (_launch.rank, _launch.size):
+            if native.identity(comm) != (_hccl_config.rank, _hccl_config.size):
                 raise RuntimeError("HCCL communicator does not match the launcher's logical world")
         except Exception:
             if owned:
@@ -246,7 +246,7 @@ def _allocate(shape, dtype, *, signal, ctx=None):
             raise OverflowError("Logical window exceeds uint64 bytes")
         mem = world.native.allocate(world.comm, nbytes, signal, _stream_handle(world.stream))
         try:
-            tensor = _launch.tensor_from_address(mem.pointer, shape, dtype, world.device)
+            tensor = _hccl_config.tensor_from_address(mem.pointer, shape, dtype, world.device)
             if (
                 tuple(tensor.shape) != shape
                 or str(tensor.dtype).removeprefix("torch.") != dtype
@@ -370,7 +370,7 @@ def wait(work):
     """Observe this generation's exact saved completion (or failure)."""
     if isinstance(work, RankWork):
         return work._ctx.wait(work)
-    if isinstance(work, Mc2Run):
+    if isinstance(work, Mc2Work):
         with _lock:
             return work.wait()
     if isinstance(work, MeshWork):

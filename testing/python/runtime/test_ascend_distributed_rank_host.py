@@ -199,7 +199,7 @@ def test_hybrid_addresses_and_channel_ownership(native):
         kernel(),
         blocks=1,
         protocols=("ub_mem", "ub_ctp"),
-        region_params=(0, 1),
+        window_params=(0, 1),
         _plan=("pull", "write", "drain"),
         _signals=(0,),
         _remote=frozenset({"X", "Y"}),
@@ -247,8 +247,8 @@ def test_framework_example_compiles_for_rank(native, compiler):
 
     ctx = dist.bind(group=group(0), mesh_shape=(2,))
     k = tilelang.compile(pull_add, target="ascend", execution_backend="distributed")
-    spec = k.artifact.communication
-    assert spec.protocols == ("ub_mem",) and spec.blocks == 4
+    dist_source = k.artifact.communication
+    assert dist_source.protocols == ("ub_mem",) and dist_source.blocks == 4
     x = dist.bind_window(ctx, Tensor(4096, shape=(4, 64)), peer_ptrs=(4096, 8192))
     dist.launch(k, x, Tensor(16384, shape=(4, 64)), ctx=ctx, stream=9)
     assert native.records[0][:2] == (0, 2)
@@ -284,12 +284,12 @@ def test_jit_rebinds_commrw(native, compiler):
         return reduce_scatter
 
     kernel = exchange()
-    spec = kernel.artifact.communication
-    assert spec.protocols == ("ub_ctp",) and spec.lanes == 1
-    assert kernel.get_kernel_source() == spec.source
+    dist_source = kernel.artifact.communication
+    assert dist_source.protocols == ("ub_ctp",) and dist_source.lanes == 1
+    assert kernel.get_kernel_source() == dist_source.source
     for base, handle in ((1024, 44), (4096, 55)):
         comm = dist.CommRW(arena=Tensor(base, "uint8", (2048,)), peer_ptrs=(8192, base), handles=(handle, 0))
-        ctx = dist.bind(group=group(), mesh_shape=spec.mesh_shape, commrw=comm)
+        ctx = dist.bind(group=group(), mesh_shape=dist_source.mesh_shape, commrw=comm)
         x = dist.bind_window(ctx, Tensor(base + 64, shape=(4, 64)))
         inbox = dist.bind_window(ctx, Tensor(base + 1088, shape=(2, 64)))
         dist.wait(dist.launch(kernel, x, inbox, Tensor(16384, shape=(2, 64)), ctx=ctx, stream=11))

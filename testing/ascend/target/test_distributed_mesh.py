@@ -42,9 +42,9 @@ def test_real_mesh_jit():
     if not bisheng.get_cann_version(bisheng.get_cann_home()).startswith(("9.1.0", "9.2.1")):
         pytest.skip("Compiling AIV communication kernels requires CANN 9.1.0 or 9.2.1")
     kernel = tilelang.compile(pull, target="ascend", execution_backend="distributed")
-    spec = kernel.artifact.communication
-    assert spec.mesh_shape == (2, 2) and spec.lanes == 1
-    assert kernel.get_kernel_source() == spec.source
+    dist_source = kernel.artifact.communication
+    assert dist_source.mesh_shape == (2, 2) and dist_source.lanes == 1
+    assert kernel.get_kernel_source() == dist_source.source
 
 
 def test_mesh_rejects_oversized_local_grid():

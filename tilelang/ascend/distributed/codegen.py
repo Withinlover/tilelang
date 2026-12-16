@@ -9,7 +9,7 @@ from tvm import tirx
 
 from tilelang.ascend.transform.distributed_mc2 import verify_mc2_protocol
 from tilelang.ascend.transform.distributed import has_distributed_calls
-from tilelang.ascend.transform.distributed_v3 import prepare_v3
+from tilelang.ascend.transform.distributed_v3 import prepare_aiv_comm
 from tilelang.backend.module import BackendContext, create_backend_context
 from tilelang.contrib import bisheng
 from tilelang.engine.lower import _prepare_device_codegen_mod, lower_to_host_device_ir
@@ -113,22 +113,22 @@ def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: 
             kernel = kernel.with_attr("tl.distributed.mc2", mc2)
             protocols, lanes = (), 1
         else:
-            kernel, protocols, plan, lanes = prepare_v3(kernel)
+            kernel, protocols, plan, lanes = prepare_aiv_comm(kernel)
             if not plan:
                 raise ValueError("Expected an explicit AIV communication operation")
 
         build = tvm.get_global_func("target.source.tilelang_ascend_distributed_mesh")
         device = tvm.IRModule({gvar: kernel})
-        source = str(build(device, world))
+        kernel_source = str(build(device, world))
         blocks = int(kernel.attrs["thread_extent"]["blockIdx.x"])
         if mc2:
-            source = f"#define TL_MC2_WORLD {world}\n#define TL_MC2_TASKS {len(plan)}\n" + source
+            kernel_source = f"#define TL_MC2_WORLD {world}\n#define TL_MC2_TASKS {len(plan)}\n" + kernel_source
         else:
             if "ub_ctp" in protocols:
-                source = f"#define TL_V3_COMM_RW 1\n#define TL_V3_CTP_LANES {lanes}\n" + source
-            source = source.replace("ascend_gemm_l1<", "tl::dist_v3::GemmConservative<")
-    communication = DistributedSource(
-        source=source,
+                kernel_source = f"#define TL_V3_COMM_RW 1\n#define TL_V3_CTP_LANES {lanes}\n" + kernel_source
+            kernel_source = kernel_source.replace("ascend_gemm_l1<", "tl::dist_v3::GemmConservative<")
+    source = DistributedSource(
+        source=kernel_source,
         symbol=str(kernel.attrs["global_symbol"]),
         device_params=tuple(param.name for param in kernel.params),
         window_params=tuple(sorted(window_params)),
@@ -136,14 +136,14 @@ def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: 
         blocks=blocks,
         mesh_shape=shape,
         remote_params=tuple(sorted(remote_params)),
-        mixed="__mix__(1, 2)" in source,
+        mixed="__mix__(1, 2)" in kernel_source,
         protocols=protocols,
         plan=plan,
         signal_params=tuple(i for i, param in enumerate(kernel.params) if param in signals),
         zero_params=tuple(i for i, param in enumerate(kernel.params) if param in zeros),
         lanes=lanes,
     )
-    return DistributedArtifact(host, device, params, source, target=target, target_host=target_host, communication=communication)
+    return DistributedArtifact(host, device, params, kernel_source, target=target, target_host=target_host, communication=source)
 
 
 def compile_device(artifact: DistributedSource) -> bytearray:

@@ -48,11 +48,11 @@ def test_mc2_borrowed_group(monkeypatch):
         session.validate.assert_not_called()
         with pytest.raises(ValueError, match="disjoint"):
             dist.launch(kernel, x, tensor(8, 1024), ctx=ctx)
-        run = dist.launch(kernel, x, y, ctx=ctx)
+        work = dist.launch(kernel, x, y, ctx=ctx)
         session.validate.assert_called_once_with(kernel.artifact.communication)
         session.launch.assert_called_once_with(kernel.artifact.communication, b"binary", (y, x), sequence=0)
-        dist.wait(run)
-        dist.wait(run)
+        dist.wait(work)
+        dist.wait(work)
         session.launch.return_value.wait.assert_called_once()
         dist.launch(kernel, x, y, ctx=ctx)
     finally:

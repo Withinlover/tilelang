@@ -206,7 +206,7 @@ class RankContext:
         for i, name in enumerate(kernel.device_params):
             ptr, nbytes, window = bindings[name]
             pointers.append(ptr)
-            if i not in kernel.region_params:
+            if i not in kernel.window_params:
                 continue
             if ctp and (window is None or not self._in_arena(ptr, nbytes)):
                 raise ValueError(f"{name}: CommRW requires a bound view in its registered arena")

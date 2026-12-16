@@ -30,17 +30,17 @@ def exchange(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: 
 
 
 def test_remote_copy():
-    artifact = export_source(pull, backend="aiv_comm")
-    assert artifact.plan == ("pull",)
-    assert ".Pull(" in artifact.source and ".Get(" not in artifact.source
+    dist_source = export_source(pull, backend="aiv_comm")
+    assert dist_source.plan == ("pull",)
+    assert ".Pull(" in dist_source.source and ".Get(" not in dist_source.source
 
 
 def test_commrw():
-    artifact = export_source(exchange, backend="aiv_comm")
-    assert artifact.plan == ("write", "write", "commit", "drain", "read", "drain")
-    assert artifact.protocols == ("ub_ctp",)
-    assert artifact.source.count(".Commit(") == 1
-    drains = [line for line in artifact.source.splitlines() if ".Drain(" in line]
+    dist_source = export_source(exchange, backend="aiv_comm")
+    assert dist_source.plan == ("write", "write", "commit", "drain", "read", "drain")
+    assert dist_source.protocols == ("ub_ctp",)
+    assert dist_source.source.count(".Commit(") == 1
+    drains = [line for line in dist_source.source.splitlines() if ".Drain(" in line]
     assert len(drains) == 2 and ", 0)" in drains[0] and ", 1)" in drains[1]
 
 
@@ -74,10 +74,10 @@ def hybrid(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: T.
 
 
 def test_hybrid():
-    artifact = export_source(hybrid, backend="aiv_comm")
-    assert artifact.protocols == ("ub_mem", "ub_ctp")
-    assert artifact.signal_params == (artifact.device_params.index("Flag"),)
-    assert ".WriteNotify(" in artifact.source and ".Poll(" in artifact.source
+    dist_source = export_source(hybrid, backend="aiv_comm")
+    assert dist_source.protocols == ("ub_mem", "ub_ctp")
+    assert dist_source.signal_params == (dist_source.device_params.index("Flag"),)
+    assert ".WriteNotify(" in dist_source.source and ".Poll(" in dist_source.source
 
 
 @T.prim_func
@@ -323,10 +323,10 @@ def _jit_mesh(func, devices):
     from tilelang.ascend import distributed as dist
 
     kernel = tilelang.compile(func, target="ascend", execution_backend="distributed")
-    spec = kernel.artifact.communication
-    print(spec.plan, flush=True)
-    config = dist.InitConfig(protocols=spec.protocols, lanes=spec.lanes)
-    return kernel, dist.init_mesh(devices, spec.mesh_shape, config=config)
+    dist_source = kernel.artifact.communication
+    print(dist_source.plan, flush=True)
+    config = dist.InitConfig(protocols=dist_source.protocols, lanes=dist_source.lanes)
+    return kernel, dist.init_mesh(devices, dist_source.mesh_shape, config=config)
 
 
 def _test_peers(devices):
