@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ctypes as C
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from math import prod
 from pathlib import Path
 from threading import RLock
@@ -11,16 +11,27 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from ._host_library import host_library_path
-
-_P, _I, _U, _Q, _S = C.c_void_p, C.c_int32, C.c_uint32, C.c_uint64, C.c_size_t
-_OUT = C.POINTER(_P)
-_MAX = 16
-_ALIGN = 32
-_DTYPES = {"float32", "int32", "float16", "bfloat16", "uint64"}
-# Checked against the CANN 9.1 acl_rt.h ABI.
-_CUBE_CORES, _VECTOR_CORES = 102, 201
-_NORMAL_ONLY, _HOST_TO_DEVICE, _DEVICE_TO_HOST = 2, 1, 2
+from ._aiv_runtime import (
+    _ALIGN,
+    _CUBE_CORES,
+    _DEVICE_TO_HOST,
+    _HOST_TO_DEVICE,
+    _I,
+    _NORMAL_ONLY,
+    _P,
+    _U,
+    _VECTOR_CORES,
+    _Native,
+    _check_blocks,
+    _check_lanes,
+    _ctp_bytes,
+    _geometry,
+    _submit_rank,
+    _validate_channels,
+    _write_ctp,
+    _write_rank_record,
+)
+from ._kernel import _DTYPES, AivCommKernel
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -45,91 +56,6 @@ class InitConfig:
             raise ValueError("arena_bytes must be a positive multiple of 64")
         if type(self.timeout_ms) is not int or not 0 < self.timeout_ms <= 2**31 - 1:
             raise ValueError("Invalid stream timeout")
-
-
-def _bind(lib, name, *types):
-    fn = getattr(lib, name)
-    fn.argtypes = types
-    fn.restype = _I
-
-    def call(*args):
-        status = fn(*args)
-        if status:
-            raise RuntimeError(f"{name} failed (status {status})")
-
-    return call
-
-
-class _Native:
-    def __init__(self, library):
-        shim = C.CDLL(host_library_path(library))
-        acl, hccl = C.CDLL("libascendcl.so"), C.CDLL("libhccl.so")
-        for short, name, types in (
-            ("init", "aclInit", (_P,)),
-            ("finalize", "aclFinalize", ()),
-            ("device", "aclrtSetDevice", (_I,)),
-            ("get_device", "aclrtGetDevice", (C.POINTER(_I),)),
-            ("event", "aclrtCreateEvent", (_OUT,)),
-            ("record_event", "aclrtRecordEvent", (_P, _P)),
-            ("query_event", "aclrtQueryEventStatus", (_P, C.POINTER(_I))),
-            ("wait_event", "aclrtSynchronizeEvent", (_P,)),
-            ("destroy_event", "aclrtDestroyEvent", (_P,)),
-            ("physical", "aclrtGetPhyDevIdByUserDevId", (_I, C.POINTER(_I))),
-            ("capacity", "aclrtGetDeviceInfo", (_I, _I, C.POINTER(C.c_int64))),
-            ("stream", "aclrtCreateStream", (_OUT,)),
-            ("destroy_stream", "aclrtDestroyStream", (_P,)),
-            ("sync", "aclrtSynchronizeStreamWithTimeout", (_P, _I)),
-            ("alloc", "aclrtMalloc", (_OUT, _S, _I)),
-            ("free", "aclrtFree", (_P,)),
-            ("copy", "aclrtMemcpy", (_P, _S, _P, _S, _I)),
-            ("load", "aclrtBinaryLoadFromData", (_P, _S, _P, _OUT)),
-            ("unload", "aclrtBinaryUnLoad", (_P,)),
-            ("function", "aclrtBinaryGetFunction", (_P, C.c_char_p, _OUT)),
-            ("submit", "aclrtLaunchKernelWithHostArgs", (_P, _U, _P, _P, _P, _S, _P, _S)),
-        ):
-            setattr(self, short, _bind(acl, name, *types))
-        self.comm_init = _bind(hccl, "HcclCommInitAll", _U, C.POINTER(_I), _OUT)
-        self.comm_destroy = _bind(hccl, "HcclCommDestroy", _P)
-        self.rank = _bind(hccl, "HcclGetRankId", _P, C.POINTER(_U))
-        self.size = _bind(hccl, "HcclGetRankSize", _P, C.POINTER(_U))
-        self._shim = shim
-        self._windows = shim.tl_mesh_windows
-        self._windows.argtypes = (_P, _I, _I, C.POINTER(_Q), C.POINTER(_Q), C.POINTER(_Q), _P, _S)
-        self._windows.restype = _I
-        self.write_record = _bind(shim, "tl_mesh_write_record", _P, _I, _I, _S, C.POINTER(_Q), C.POINTER(_Q), C.POINTER(_Q))
-        shim.tl_mesh_record_size.argtypes = ()
-        shim.tl_mesh_record_size.restype = _S
-        self.record_size = shim.tl_mesh_record_size()
-
-    def ctp_queue_ids(self, handle):
-        if not hasattr(self._shim, "tl_mesh_ctp_queue_ids"):
-            return None
-        query = _bind(self._shim, "tl_mesh_ctp_queue_ids", _Q, C.POINTER(_Q), C.POINTER(_Q))
-        sq, cq = _Q(), _Q()
-        query(handle, C.byref(sq), C.byref(cq))
-        return sq.value, cq.value
-
-    def ctp_windows(self, comm, rank, size, lanes):
-        name = "tl_mesh_ctp_lanes" if lanes > 1 else "tl_mesh_ctp_windows"
-        if not hasattr(self._shim, name):
-            raise RuntimeError("Rebuild the Ascend mesh host library with CANN CommRW support")
-        fn = getattr(self._shim, name)
-        extra = (lanes,) if lanes > 1 else ()
-        fn.argtypes = (*self._windows.argtypes, C.POINTER(_Q), *([_I] if extra else []))
-        fn.restype = _I
-        local, capacity = _Q(), _Q()
-        peers, handles = (_Q * size)(), (_Q * (size * lanes))()
-        error = C.create_string_buffer(512)
-        if fn(comm, rank, size, C.byref(local), C.byref(capacity), peers, error, len(error), handles, *extra):
-            raise RuntimeError(f"rank {rank} CTP: {error.value.decode(errors='replace')}")
-        return local.value, capacity.value, tuple(peers), tuple(handles)
-
-    def windows(self, comm, rank, size):
-        local, capacity, peers = _Q(), _Q(), (_Q * size)()
-        error = C.create_string_buffer(512)
-        if self._windows(comm, rank, size, C.byref(local), C.byref(capacity), peers, error, len(error)):
-            raise RuntimeError(f"rank {rank}: {error.value.decode(errors='replace')}")
-        return local.value, capacity.value, tuple(peers)
 
 
 @dataclass(frozen=True, eq=False)
@@ -158,124 +84,11 @@ class MeshBuffer:
         return array
 
 
-@dataclass(frozen=True, eq=False)
-class AivCommKernel:
-    """Compiled kernel with explicit AIV communication over UB_MEM, UB_CTP or both."""
-
-    symbol: str
-    mesh_shape: tuple[int, ...]
-    blocks: int
-    device_params: tuple[str, ...]
-    window_params: tuple[int, ...]
-    _binary: bytes = field(repr=False)
-    # (name, shape, dtype) triples in original DSL parameter order.
-    _parameters: tuple
-    _remote: frozenset[str]
-    _mixed: bool
-    protocols: tuple[str, ...] = ("ub_mem",)
-    _plan: tuple = ()
-    _signals: tuple = ()
-    _zeros: tuple = ()
-    lanes: int = 1
-
-    def dump_plan(self):
-        """Static sites before control flow expansion, not dynamic invocation counts."""
-        return dict(
-            protocols=self.protocols,
-            blocks=self.blocks,
-            mixed=self._mixed,
-            operations=self._plan,
-            lanes=self.lanes if "ub_ctp" in self.protocols else 0,
-            comm_workspace_bytes=512 if "ub_ctp" in self.protocols else 0,
-            waits=tuple(op for op in self._plan if op in {"drain", "wait_until"}),
-            explicit_commits=sum(op == "commit" for op in self._plan),
-        )
-
-
 @dataclass(eq=False)
 class MeshWork:
     _mesh: MeshContext
     _done: bool = False
     _error: Exception | None = None
-
-
-def _geometry(devices, mesh_shape):
-    devices, shape = tuple(devices), tuple(mesh_shape)
-    if not 2 <= len(devices) <= _MAX or any(type(d) is not int or not 0 <= d < 2**31 for d in devices):
-        raise ValueError("Expected 2 to 16 nonnegative device IDs")
-    if len(set(devices)) != len(devices):
-        raise ValueError("Duplicate device ID")
-    if not 1 <= len(shape) <= 2 or any(type(d) is not int or d < 1 for d in shape) or prod(shape) != len(devices):
-        raise ValueError("Mesh shape must match the device list")
-    return devices, shape
-
-
-def _validate_channels(native, handles, rank, size, lanes):
-    """A different ChannelHandle need not imply a different physical queue."""
-    if len(handles) != lanes * size:
-        raise ValueError("Expected one CommRW channel row per lane")
-    resources = set()
-    for index, handle in enumerate(handles):
-        if type(handle) is not int or not 0 <= handle < 2**64 or (index % size == rank) != (handle == 0):
-            raise ValueError("Expected nonzero CommRW handles and zero for self in every lane")
-        if not handle:
-            continue
-        if ("handle", handle) in resources:
-            raise ValueError("Duplicate CommRW handle across lanes or peers")
-        resources.add(("handle", handle))
-        ids = native.ctp_queue_ids(handle)
-        if ids is None:
-            if lanes > 1:
-                raise RuntimeError("Multi-lane CommRW needs the SDK channel entity headers and a rebuilt Host adapter")
-            continue
-        for kind, address in zip(("SQ", "CQ"), ids):
-            if not address or (kind, address) in resources:
-                raise ValueError(f"Missing or shared physical {kind} across CommRW lanes or peers")
-            resources.add((kind, address))
-    return resources
-
-
-def _ctp_bytes(lanes):
-    return ((lanes + 1) * _MAX + 1) * 8
-
-
-def _write_ctp(native, ptr, handles, bases, local):
-    """Retain lane 0, peer bases and local base at the V3 offsets, then append extra rows."""
-    size = len(bases)
-    lanes = len(handles) // size
-    table = (_Q * (_ctp_bytes(lanes) // 8))()
-    table[:size] = handles[:size]
-    table[_MAX : _MAX + size] = bases
-    table[2 * _MAX] = local
-    for lane in range(1, lanes):
-        start = (lane + 1) * _MAX + 1
-        table[start : start + size] = handles[lane * size : (lane + 1) * size]
-    native.copy(ptr + native.record_size, C.sizeof(table), table, C.sizeof(table), _HOST_TO_DEVICE)
-
-
-def _check_lanes(kernel, context):
-    if "ub_ctp" in kernel.protocols and kernel.lanes > context.lanes:
-        raise ValueError(f"Kernel needs {kernel.lanes} independent CommRW lanes per peer, context provides {context.lanes}")
-
-
-def _write_rank_record(native, ptr, kernel, rank, size, regions):
-    """Pack regions by device ABI index. The self peer entry carries the V3 signal tag."""
-    count = len(kernel.device_params)
-    locals_, bytes_, peers = (_Q * count)(), (_Q * count)(), (_Q * (count * size))()
-    for i, local, nbytes, mapped, signal in regions:
-        locals_[i], bytes_[i] = local, nbytes
-        if kernel._plan and signal:
-            peers[i * size + rank] = 1
-        if kernel.device_params[i] in kernel._remote:
-            for peer, base in enumerate(mapped):
-                if peer != rank:
-                    peers[i * size + peer] = base
-    native.write_record(ptr, rank, size, count, locals_, bytes_, peers)
-
-
-def _submit_rank(native, fn, blocks, stream, pointers, record):
-    values = (_P * (len(pointers) + 1))(*pointers, record)
-    native.submit(fn, blocks, stream, None, values, C.sizeof(values), None, 0)
 
 
 class MeshContext:
@@ -649,56 +462,3 @@ def finalize_mesh(ctx):
         ctx._finalize()
         if ctx is _owner:
             _owner = None
-
-
-def _check_blocks(blocks, mixed, limits):
-    if any(blocks > (min(cube, vec // 2) if mixed else vec) for cube, vec in limits):
-        raise ValueError("Compiled local block count exceeds mesh device capacity")
-
-
-def _build_aiv_comm_kernel(func, source):
-    """Build a kernel with explicit AIV communication in the original DSL argument order."""
-    from .codegen import compile_device
-
-    specs = []
-    for p in func.params:
-        if p not in func.buffer_map:
-            raise ValueError("Only static buffer parameters are supported by AIV communication kernels")
-        buf = func.buffer_map[p]
-        name, dtype = buf.name, str(buf.dtype)
-        try:
-            shape = tuple(int(d) for d in buf.shape)
-            strides = tuple(int(d) for d in buf.strides)
-            offset = int(buf.elem_offset)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("AIV communication kernels require static shapes and strides") from exc
-        if offset or (strides and strides != tuple(prod(shape[i + 1 :]) for i in range(len(shape)))):
-            raise ValueError("AIV communication kernels require zero-offset compact row-major buffers")
-        if not shape or min(shape) < 1 or dtype not in _DTYPES:
-            raise ValueError("Expected a supported mesh dtype with positive static dimensions")
-        specs.append((name, shape, dtype))
-    order = source.device_params
-    if not 1 <= len(specs) <= _MAX or len(order) != len(specs) or len(set(order)) != len(order) or set(order) != {p[0] for p in specs}:
-        raise ValueError("Cannot map the original buffers to the device ABI")
-    if not source.remote_params or not set(source.remote_params).issubset(source.window_params):
-        raise ValueError("Expected compiler-identified remote windows")
-    remote = frozenset(order[i] for i in source.remote_params)
-    binary = bytes(compile_device(source))
-    if len(binary) < 64 or binary[:6] != b"\x7fELF\x02\x01" or binary[16:18] != b"\x02\x00":
-        raise ValueError("Expected an executable little-endian AIBIN")
-    return AivCommKernel(
-        source.symbol,
-        source.mesh_shape,
-        source.blocks,
-        order,
-        source.window_params,
-        binary,
-        tuple(specs),
-        remote,
-        source.mixed,
-        protocols=source.protocols,
-        _plan=source.plan,
-        _signals=source.signal_params,
-        _zeros=source.zero_params,
-        lanes=source.lanes,
-    )

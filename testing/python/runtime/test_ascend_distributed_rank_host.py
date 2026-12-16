@@ -10,7 +10,7 @@ import pytest
 
 import tilelang
 from tilelang.ascend import distributed as dist
-from tilelang.ascend.distributed import _mesh as m
+from tilelang.ascend.distributed import _aiv_runtime as aiv_runtime
 
 
 class Native:
@@ -110,7 +110,7 @@ def group(rank=1):
 
 
 def kernel():
-    return m.AivCommKernel(
+    return aiv_runtime.AivCommKernel(
         "pull", (2,), 2, ("Y", "X"), (1,), b"image", (("X", (8,), "float32"), ("Y", (8,), "float32")), frozenset({"X"}), False
     )
 
@@ -118,7 +118,7 @@ def kernel():
 @pytest.fixture
 def native(monkeypatch):
     fake = Native()
-    monkeypatch.setattr(m, "_Native", lambda _: fake)
+    monkeypatch.setattr(aiv_runtime, "_Native", lambda _: fake)
     yield fake
     fake.device_id = 5
     for context in tuple(dist._bindings):

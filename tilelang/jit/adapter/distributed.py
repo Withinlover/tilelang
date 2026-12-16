@@ -3,8 +3,7 @@
 from functools import partial
 
 from tilelang.ascend import distributed as dist
-from tilelang.ascend.distributed._mc2 import _build_mc2_kernel
-from tilelang.ascend.distributed._mesh import _build_aiv_comm_kernel
+from tilelang.ascend.distributed._kernel import _build_aiv_comm_kernel, _build_mc2_kernel
 from tilelang.ascend.distributed.codegen import DistributedArtifact, lower_distributed
 from tilelang.contrib.bisheng import get_target_npu_arch
 from tilelang.jit.adapter.base import BaseKernelAdapter

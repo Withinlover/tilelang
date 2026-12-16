@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from math import prod
 from weakref import WeakSet
 
+from ._kernel import Mc2Kernel
+
 
 @dataclass(frozen=True, kw_only=True)
 class Mc2Config:
@@ -19,15 +21,6 @@ class Mc2Config:
             raise ValueError("MC2 engine must be ccu or aicpu_ts")
         if self.group is None:
             raise ValueError("MC2 requires a live framework HCCL group")
-
-
-@dataclass(frozen=True, eq=False)
-class Mc2Kernel:
-    """Device code and static communication requirements, independent of a session."""
-
-    source: object
-    binary: bytes
-    params: tuple
 
 
 @dataclass(eq=False)
@@ -50,28 +43,6 @@ class Mc2Work:
                 self.ctx.pending.remove(self)
         if self.error is not None:
             raise self.error
-
-
-def _build_mc2_kernel(func, source):
-    from .codegen import compile_device
-
-    params = []
-    for key in func.params:
-        if key not in func.buffer_map:
-            raise TypeError("MC2 expects static GM tensors")
-        buf = func.buffer_map[key]
-        dims = tuple(int(n) for n in buf.shape)
-        if (
-            not dims
-            or min(dims) < 1
-            or int(buf.elem_offset)
-            or (buf.strides and tuple(map(int, buf.strides)) != tuple(prod(dims[i + 1 :]) for i in range(len(dims))))
-        ):
-            raise ValueError("MC2 expects compact, positive, zero-offset tensor parameters")
-        params.append((buf.name, dims, str(buf.dtype)))
-    if len(params) != len(source.device_params) or set(source.device_params) != {p[0] for p in params}:
-        raise ValueError("Cannot map MC2 arguments to the device ABI")
-    return Mc2Kernel(source, bytes(compile_device(source)), tuple(params))
 
 
 class Mc2Context:

@@ -6,14 +6,22 @@ multi-device process. Both run the same kernels with explicit AIV communication.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from math import prod
 from threading import RLock
-from collections.abc import Callable
 
 from tilelang.jit.kernel import JITKernel
 
-from ._hccl import ROOT_INFO_BYTES, Hccl
+from ._hccl import (
+    ROOT_INFO_BYTES,
+    Hccl,
+    HostWork,
+    _HcclConfig,
+    _World,
+    _complete,
+    _drain,
+    _stream_handle,
+    _stream_on_device,
+)
 from ._mc2 import Mc2Config, Mc2Context, Mc2Work
 from ._mesh import (
     InitConfig,
@@ -83,37 +91,6 @@ def bind_window(ctx, tensor, *, peer_ptrs=None, signal=False, owner=None):
     return ctx.bind_window(tensor, peer_ptrs, signal, owner)
 
 
-@dataclass(frozen=True)
-class _HcclConfig:
-    rank: int
-    size: int
-    root_info: bytes | None
-    communicator: int | None
-    tensor_from_address: Callable | None
-    current_stream: Callable | None
-
-
-@dataclass(eq=False)
-class HostWork:
-    generation: int
-    event: int
-    stream: object
-    error: Exception | None = None
-    done: bool = False
-
-
-@dataclass
-class _World:
-    generation: int
-    comm: int
-    owned: bool
-    native: Hccl
-    stream: object
-    device: int
-    resources: dict = field(default_factory=dict)
-    pending: set[HostWork] = field(default_factory=set)
-
-
 def configure_hccl(*, rank, world_size, tensor_from_address=None, root_info=None, communicator=None, current_stream=None):
     """Provide launcher bindings before dist.init.
 
@@ -140,20 +117,6 @@ def configure_hccl(*, rank, world_size, tensor_from_address=None, root_info=None
         ):
             raise TypeError("Launcher stream provider and tensor importer must be callable")
         _hccl_config = _HcclConfig(rank, world_size, root_info, communicator, tensor_from_address, current_stream)
-
-
-def _stream_handle(stream):
-    handle = getattr(stream, "npu_stream", stream)
-    if type(handle) is not int or handle < 0:
-        raise TypeError("Expected an ACL stream handle or an NPU Stream")
-    return handle
-
-
-def _stream_on_device(stream, device):
-    bound = getattr(getattr(stream, "device", None), "index", None)
-    if bound is not None and bound != device:
-        raise ValueError("The stream belongs to another device")
-    return _stream_handle(stream)
 
 
 def init_mesh(devices, mesh_shape, *, library=None, protocols=None, config=None):
@@ -351,21 +314,6 @@ class _Host:
 host = _Host()
 
 
-def _complete(world, work):
-    if not work.done:
-        if work not in world.pending:
-            raise ValueError("HostWork was not created by this world")
-        try:
-            world.native.complete_event(work.event)
-        except Exception as exc:
-            work.error = exc
-        finally:
-            world.pending.remove(work)
-            work.done = True
-    if work.error is not None:
-        raise work.error
-
-
 def wait(work):
     """Observe this generation's exact saved completion (or failure)."""
     if isinstance(work, RankWork):
@@ -381,12 +329,6 @@ def wait(work):
         world = _active()
         if work.generation != world.generation:
             raise ValueError("HostWork belongs to another initialization generation")
-        _complete(world, work)
-
-
-def _drain(world):
-    world.native.sync_stream(_stream_handle(world.stream))
-    for work in tuple(world.pending):
         _complete(world, work)
 
 
