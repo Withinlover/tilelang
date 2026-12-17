@@ -1998,9 +1998,34 @@ bool CodeGenTileLangAscend::EmitDistributed_(const CallNode *op,
        << PrintExpr(op->args[1]) << "}";
     return true;
   }
+  if (name == "mc2_all_gather") {
+    ICHECK_EQ(op->args.size(), 7U);
+    const auto *region = op->args[0].as<CallNode>();
+    ICHECK(region && DistributedOp(region) == "region");
+    const auto *base = region->args[0].as<VarNode>();
+    ICHECK(base);
+    const auto *ptr = base->type_annotation.as<PointerTypeNode>();
+    ICHECK(ptr);
+    const auto *element = ptr->element_type.as<PrimTypeNode>();
+    ICHECK(element);
+    auto dtype = element->dtype;
+    const char *suffix = dtype == DataType::Float(32)    ? "FP32"
+                         : dtype == DataType::Int(32)    ? "INT32"
+                         : dtype == DataType::Float(16)  ? "FP16"
+                         : dtype == DataType::BFloat(16) ? "BFP16"
+                                 : nullptr;
+    ICHECK(suffix) << "Unsupported MC2 element type";
+    const auto *commit = op->args[6].as<IntImmNode>();
+    ICHECK(commit && commit->dtype.is_bool()) << "MC2 commit must be constant";
+    os << "tl_dist_context.AllGather" << (commit->value ? "<true>" : "") << "("
+       << PrintExpr(op->args[0]) << ", " << PrintExpr(op->args[1])
+       << ", AscendC::HCCL_DATA_TYPE_" << suffix << ", tl::dist_v3::GatherLayout{"
+       << PrintExpr(op->args[2]) << ", " << PrintExpr(op->args[3]) << ", "
+       << PrintExpr(op->args[4]) << ", " << PrintExpr(op->args[5]) << "})";
+    return true;
+  }
   const char *collective =
-      name == "mc2_all_gather"          ? "AllGather"
-      : name == "mc2_all_reduce"        ? "AllReduce"
+      name == "mc2_all_reduce"        ? "AllReduce"
       : name == "mc2_reduce_scatter"    ? "ReduceScatter"
       : name == "mc2_all_to_all"        ? "AllToAll"
       : name == "mc2_all_to_all_varlen" ? "AllToAllV"

@@ -31,6 +31,13 @@ struct Remote {
   int32_t peer;
 };
 
+struct GatherLayout {
+  uint32_t ranks;
+  uint64_t count;
+  uint64_t stride;
+  uint64_t repeat;
+};
+
 class Context {
 public:
   __aicore__ explicit Context(__gm__ const Launch* launch, int world = 0)
@@ -58,32 +65,39 @@ public:
     return launch_->mesh.world ? launch_->mesh.world : TL_MC2_WORLD;
   }
 
-  __aicore__ int32_t AllGather(Region x, Region y, AscendC::HcclDataType dtype, uint8_t k) {
+  template <bool commit = false>
+  __aicore__ int32_t AllGather(Region x, Region y, AscendC::HcclDataType dtype, GatherLayout layout) {
     if (!active_)
       return 0;
+    Require(issued_ < kMaxRequests);
+    CheckLayout(x.count, y.count, layout);
+    if constexpr (commit)
+      AscendC::PipeBarrier<PIPE_ALL>();
     SelectTiling();
-    return Checked(hccl_.template AllGather<false>(Address(x), Address(y), x.count / k, dtype, x.count, k));
+    const auto k = static_cast<uint8_t>(layout.repeat);
+    return Track(hccl_.template AllGather<commit>(Address(x), Address(y), layout.count, dtype, layout.stride, k), k,
+                 commit ? k : 0);
   }
 
   __aicore__ int32_t AllReduce(Region x, Region y, AscendC::HcclDataType dtype, AscendC::HcclReduceOp op, uint8_t k) {
     if (!active_)
       return 0;
     SelectTiling();
-    return Checked(hccl_.template AllReduce<false>(Address(x), Address(y), x.count / k, dtype, op, k));
+    return Track(hccl_.template AllReduce<false>(Address(x), Address(y), x.count / k, dtype, op, k), k);
   }
 
   __aicore__ int32_t ReduceScatter(Region x, Region y, AscendC::HcclDataType dtype, AscendC::HcclReduceOp op, uint8_t k) {
     if (!active_)
       return 0;
     SelectTiling();
-    return Checked(hccl_.template ReduceScatter<false>(Address(x), Address(y), y.count / k, dtype, op, y.count, k));
+    return Track(hccl_.template ReduceScatter<false>(Address(x), Address(y), y.count / k, dtype, op, y.count, k), k);
   }
 
   __aicore__ int32_t AllToAll(Region x, Region y, AscendC::HcclDataType dtype, uint64_t count, uint8_t k) {
     if (!active_)
       return 0;
     SelectTiling();
-    return Checked(hccl_.template AlltoAll<false>(Address(x), Address(y), count, dtype, count * k, k));
+    return Track(hccl_.template AlltoAll<false>(Address(x), Address(y), count, dtype, count * k, k), k);
   }
 
   __aicore__ int32_t AllToAllV(Region x, Region y, AscendC::HcclDataType dtype, Region sc, Region sd, Region rc, Region rd, uint8_t k) {
@@ -102,7 +116,7 @@ public:
       for (int j = 0; j < i; ++j)
         Require(!receives[i] || !receives[j] || to[j] + receives[j] * k <= to[i] || to[i] + receives[i] * k <= to[j]);
     }
-    return Checked(hccl_.template AlltoAllV<false>(Address(x), sends, from, dtype, Address(y), receives, to, dtype, k));
+    return Track(hccl_.template AlltoAllV<false>(Address(x), sends, from, dtype, Address(y), receives, to, dtype, k), k);
   }
 
   __aicore__ int32_t AllToAllVWrite(Region x, Region offsets, Region sizes, uint64_t remote, uint64_t local) {
@@ -114,15 +128,21 @@ public:
       auto size = i == Rank() ? local : Entry(sizes, i);
       Require(start <= x.count * x.width && size <= x.count * x.width - start);
     }
-    return Checked(hccl_.template AlltoAllvWrite<false>(Address(x), Address(offsets), Address(sizes), remote, local));
+    return Track(hccl_.template AlltoAllvWrite<false>(Address(x), Address(offsets), Address(sizes), remote, local), 1);
   }
 
-  __aicore__ void Commit(int32_t work) {
-    if (active_)
-      hccl_.Commit(static_cast<AscendC::HcclHandle>(work));
+  __aicore__ void Commit(int32_t id) {
+    if (!active_)
+      return;
+    Require(id >= 0 && id < issued_);
+    auto& request = requests_[id];
+    Require(request.committed < request.repeat);
+    AscendC::PipeBarrier<PIPE_ALL>();
+    hccl_.Commit(request.handle);
+    ++request.committed;
   }
 
-  __aicore__ void Wait(int32_t work) {
+  __aicore__ void Wait(int32_t id) {
     // gm[15] is a zeroed host-allocated release flag shared by this rank's blocks.
     auto flag = reinterpret_cast<__gm__ uint32_t*>(launch_->gm[15]);
     if (!active_) {
@@ -132,7 +152,12 @@ public:
         Require(asc_get_system_cycle() - start < 10000000000LL);
       return;
     }
-    Require(hccl_.Wait(static_cast<AscendC::HcclHandle>(work)) == 0);
+    Require(id == next_wait_ && id < issued_);
+    auto& request = requests_[id];
+    Require(request.waited < request.committed);
+    Require(hccl_.Wait(request.handle) == 0);
+    if (++request.waited == request.repeat)
+      ++next_wait_;
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(7);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(7);
@@ -141,8 +166,12 @@ public:
   }
 
   __aicore__ void Finish() {
-    if (active_)
-      hccl_.Finalize();
+    if (!active_)
+      return;
+    // Finalizing an uncommitted request can hang the server.
+    Require(next_wait_ == issued_);
+    hccl_.Finalize();
+    AscendC::PipeBarrier<PIPE_ALL>();
   }
 
   // AIV window operations can be combined with MC2 tasks on the same rank.
@@ -179,6 +208,25 @@ private:
       trap();
   }
 
+  __aicore__ int32_t Track(AscendC::HcclHandle work, uint8_t repeat, uint8_t committed = 0) {
+    Require(work >= 0);
+    Require(issued_ < kMaxRequests);
+    requests_[issued_] = {work, repeat, committed, 0};
+    return issued_++;
+  }
+
+  __aicore__ void CheckLayout(uint64_t input, uint64_t output, GatherLayout& layout) {
+    // Check runtime scalars before narrowing repeat or multiplying counts.
+    Require(layout.ranks >= 2 && hccl_.GetRankDim() == layout.ranks);
+    Require(layout.repeat > 0 && layout.repeat <= 255);
+    Require(layout.count > 0 && layout.count <= input / layout.repeat);
+    const uint64_t total = layout.count * layout.repeat;
+    if (layout.stride == 0 && layout.repeat > 1)
+      layout.stride = total;
+    const uint64_t pitch = layout.stride ? layout.stride : total;
+    Require(pitch >= total && output >= total && pitch <= (output - total) / (layout.ranks - 1));
+  }
+
   // The host marks alloc_signal in the unused self peer entry.
   __aicore__ bool IsSignal(Region r) const {
     Require(r.index < 16);
@@ -208,11 +256,6 @@ private:
     ++next_;
   }
 
-  __aicore__ static int32_t Checked(AscendC::HcclHandle work) {
-    Require(work >= 0);
-    return work;
-  }
-
   __aicore__ uint64_t Entry(Region table, int i) const {
     return ::tl::read_gm_bypass_dcache(reinterpret_cast<__gm__ uint64_t*>(Address(table)) + i);
   }
@@ -222,6 +265,16 @@ private:
     return reinterpret_cast<GM_ADDR>(launch_->gm[region.index] + region.offset * region.width);
   }
 
+  struct Request {
+    AscendC::HcclHandle handle;
+    uint8_t repeat;
+    uint8_t committed;
+    uint8_t waited;
+  };
+  static constexpr int32_t kMaxRequests = 63;
+  Request requests_[kMaxRequests];
+  int32_t issued_ = 0;
+  int32_t next_wait_ = 0;
   static constexpr size_t kTilingBytes = sizeof(Mc2InitTiling) + TL_MC2_TASKS * sizeof(Mc2CcTiling);
   static_assert(kTilingBytes % sizeof(uint64_t) == 0);
   static constexpr size_t kTilingWords = kTilingBytes / sizeof(uint64_t);

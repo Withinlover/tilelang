@@ -27,7 +27,7 @@ TL_DIST_OP("remote", 2, kPure);
 TL_DIST_OP("region", 4, kPure);
 
 // MC2 collective tasks.
-TL_DIST_OP("mc2_all_gather", 3, kOpaque);
+TL_DIST_OP("mc2_all_gather", 7, kOpaque); // src, dst, ranks, count, stride, repeat, commit
 TL_DIST_OP("mc2_all_reduce", 4, kOpaque);
 TL_DIST_OP("mc2_reduce_scatter", 4, kOpaque);
 TL_DIST_OP("mc2_all_to_all", 4, kOpaque);
