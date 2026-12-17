@@ -3,6 +3,7 @@
 #include <adv_api/hccl/hccl.h>
 #include <adv_api/kernel_tiling.h>
 #include "dcache_bypass.h"
+#include "kernel_operator.h"
 
 namespace tl::dist_v3 {
 
@@ -23,7 +24,11 @@ struct Region {
 
 class Context {
 public:
-  __aicore__ explicit Context(__gm__ const Launch* launch) : launch_(launch) {
+  __aicore__ explicit Context(__gm__ const Launch* launch)
+      : launch_(launch), active_(AscendC::GetBlockIdx() == 0) {
+    // Only block 0 holds the HCCL handle and drives the collective.
+    if (!active_)
+      return;
     Require(launch_->context != 0 && launch_->init_tiling != 0);
     // InitV2 consumes scalar-local tiling.
     auto gm = reinterpret_cast<__gm__ const uint64_t*>(launch_->init_tiling);
@@ -34,30 +39,40 @@ public:
     Require(hccl_.GetRankDim() == TL_MC2_WORLD);
   }
 
-  __aicore__ int Rank() { return hccl_.GetRankId(); }
+  __aicore__ int Rank() { return active_ ? hccl_.GetRankId() : 0; }
   __aicore__ int WorldSize() { return TL_MC2_WORLD; }
 
   __aicore__ int32_t AllGather(Region x, Region y, AscendC::HcclDataType dtype, uint8_t k) {
+    if (!active_)
+      return 0;
     SelectTiling();
     return Checked(hccl_.template AllGather<false>(Address(x), Address(y), x.count / k, dtype, x.count, k));
   }
 
   __aicore__ int32_t AllReduce(Region x, Region y, AscendC::HcclDataType dtype, AscendC::HcclReduceOp op, uint8_t k) {
+    if (!active_)
+      return 0;
     SelectTiling();
     return Checked(hccl_.template AllReduce<false>(Address(x), Address(y), x.count / k, dtype, op, k));
   }
 
   __aicore__ int32_t ReduceScatter(Region x, Region y, AscendC::HcclDataType dtype, AscendC::HcclReduceOp op, uint8_t k) {
+    if (!active_)
+      return 0;
     SelectTiling();
     return Checked(hccl_.template ReduceScatter<false>(Address(x), Address(y), y.count / k, dtype, op, y.count, k));
   }
 
   __aicore__ int32_t AllToAll(Region x, Region y, AscendC::HcclDataType dtype, uint64_t count, uint8_t k) {
+    if (!active_)
+      return 0;
     SelectTiling();
     return Checked(hccl_.template AlltoAll<false>(Address(x), Address(y), count, dtype, count * k, k));
   }
 
   __aicore__ int32_t AllToAllV(Region x, Region y, AscendC::HcclDataType dtype, Region sc, Region sd, Region rc, Region rd, uint8_t k) {
+    if (!active_)
+      return 0;
     SelectTiling();
     // AlltoAllV takes scalar-local arrays, unlike AlltoAllvWrite's GM_ADDR.
     uint64_t sends[TL_MC2_WORLD], from[TL_MC2_WORLD], receives[TL_MC2_WORLD], to[TL_MC2_WORLD];
@@ -75,6 +90,8 @@ public:
   }
 
   __aicore__ int32_t AllToAllVWrite(Region x, Region offsets, Region sizes, uint64_t remote, uint64_t local) {
+    if (!active_)
+      return 0;
     SelectTiling();
     for (int i = 0; i < TL_MC2_WORLD; ++i) {
       auto start = Entry(offsets, i);
@@ -84,16 +101,33 @@ public:
     return Checked(hccl_.template AlltoAllvWrite<false>(Address(x), Address(offsets), Address(sizes), remote, local));
   }
 
-  __aicore__ void Commit(int32_t work) { hccl_.Commit(static_cast<AscendC::HcclHandle>(work)); }
+  __aicore__ void Commit(int32_t work) {
+    if (active_)
+      hccl_.Commit(static_cast<AscendC::HcclHandle>(work));
+  }
 
   __aicore__ void Wait(int32_t work) {
+    // gm[15] is a zeroed host-allocated release flag shared by this rank's blocks.
+    auto flag = reinterpret_cast<__gm__ uint32_t*>(launch_->gm[15]);
+    if (!active_) {
+      Require(flag != nullptr);
+      auto start = asc_get_system_cycle();
+      while (::tl::read_gm_bypass_dcache(flag) == 0)
+        Require(asc_get_system_cycle() - start < 10000000000LL);
+      return;
+    }
     Require(hccl_.Wait(static_cast<AscendC::HcclHandle>(work)) == 0);
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(7);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(7);
+    if (flag != nullptr)
+      ::tl::write_gm_bypass_dcache(flag, 1u);
   }
 
-  __aicore__ void Finish() { hccl_.Finalize(); }
+  __aicore__ void Finish() {
+    if (active_)
+      hccl_.Finalize();
+  }
 
 private:
   __aicore__ static void Require(bool ok) {
@@ -125,6 +159,7 @@ private:
   static_assert(kTilingBytes % sizeof(uint64_t) == 0);
   static constexpr size_t kTilingWords = kTilingBytes / sizeof(uint64_t);
   uint32_t next_ = 0;
+  bool active_;
   uint64_t tiling_[kTilingWords];
   static constexpr AscendC::HcclServerConfig kAiv0 = {AscendC::CoreType::ON_AIV, 0};
 #if defined(TL_MC2_CCU)

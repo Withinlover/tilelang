@@ -774,9 +774,11 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
       ICHECK(blocks && blocks->value >= 1 && blocks->value <= 32)
           << "Distributed mesh supports 1 to 32 local blocks";
     } else {
-      ICHECK(grid && grid.value().count("blockIdx.x") &&
-             is_const_int(grid.value()["blockIdx.x"], 1))
-          << "MC2 requires exactly one block";
+      ICHECK(grid && grid.value().count("blockIdx.x"))
+          << "MC2 requires a static local block grid";
+      const auto *blocks = grid.value()["blockIdx.x"].as<IntImmNode>();
+      ICHECK(blocks && blocks->value >= 1 && blocks->value <= 32)
+          << "MC2 supports 1 to 32 local blocks";
     }
     name_supply_->ReserveName("tl_dist_launch");
     name_supply_->ReserveName("tl_dist_context");

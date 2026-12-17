@@ -4,7 +4,7 @@ from tilelang.ascend import language as T
 
 RANKS = 2
 N = 1024  # float32 elements per rank
-BLOCKS = 28  # local AIV blocks: block 0 drives MC2, every block owns a slice of the epilogue
+BLOCKS = 1  # local AIV blocks: the single block drives MC2 and the whole epilogue
 
 
 def make_mc2_all_reduce(*, n=N, ranks=RANKS):
