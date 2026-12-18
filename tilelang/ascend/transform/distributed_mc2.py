@@ -98,7 +98,7 @@ def _add(a, b):
 def _le(a, b):
     if _is_static(a) and _is_static(b):
         return _static_value(a) <= _static_value(b)
-    return arith.Analyzer().can_prove(_expr(a) <= _expr(b))
+    return arith.Analyzer().can_prove(_expr(a) <= _expr(b)) or _same(a, b)
 
 
 def _same(a, b):
@@ -111,8 +111,11 @@ def _same(a, b):
         return True
 
     def bare(expr):
-        while isinstance(expr, tirx.Cast):
-            expr = expr.value
+        checked = tvm.ir.Op.get("tl.ascend_checked_uint64")
+        while isinstance(expr, tirx.Cast) or (
+            isinstance(expr, tirx.Call) and expr.op.same_as(checked)
+        ):
+            expr = expr.value if isinstance(expr, tirx.Cast) else expr.args[0]
         return expr
 
     return tvm.ir.structural_equal(bare(left), bare(right))
