@@ -73,8 +73,10 @@ def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: 
         [(gvar, kernel)] = device.functions.items()
         window_params, remote_params = set(), set()
         signals, zeros = set(), set()
+        has_v3 = False
 
         def visit(node):
+            nonlocal has_v3
             if not isinstance(node, tirx.Call) or not isinstance(node.op, tvm.ir.Op):
                 return
             name = node.op.name
@@ -82,8 +84,8 @@ def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: 
                 return
             if name.startswith("tl.distributed.mc2_") and not mc2:
                 raise ValueError("MC2 operations require an explicit MC2 backend")
-            if mc2 and (name == "tl.distributed.remote" or name.startswith("tl.distributed.v3_")):
-                raise ValueError("MC2 cannot mix AIV communication and MC2 tasks")
+            if name.startswith("tl.distributed.v3_"):
+                has_v3 = True
             if name == "tl.distributed.remote":
                 region = node.args[0]
                 for i, param in enumerate(kernel.params):
@@ -107,6 +109,11 @@ def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: 
         tirx.stmt_functor.post_order_visit(kernel.body, visit)
         if signals & zeros:
             raise ValueError("Signal epochs must be nonzero")
+        protocols, plan, lanes = ("ub_mem",), (), 1
+        if has_v3 or not mc2:
+            kernel, protocols, plan, lanes = prepare_v3(kernel)
+            if not plan:
+                raise ValueError("Expected a mesh communication operation")
         if mc2:
             plan = verify_mc2_protocol(kernel.body, world)
             if mc2 != "ccu" and "mc2_all_to_all_v_write" in plan:
@@ -122,6 +129,7 @@ def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: 
         device = tvm.IRModule({gvar: kernel})
         kernel_source = str(build(device, world))
         blocks = int(kernel.attrs["thread_extent"]["blockIdx.x"])
+        defines = []
         if mc2:
             kernel_source = f"#define TL_MC2_WORLD {world}\n#define TL_MC2_TASKS {len(plan)}\n" + kernel_source
         else:

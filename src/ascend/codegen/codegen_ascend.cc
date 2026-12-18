@@ -754,7 +754,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     const auto mc2 = f->GetAttr<ffi::String>("tl.distributed.mc2");
     ICHECK(distributed_mesh_world_ >= 2)
         << "Distributed mesh kernels require execution_backend=\"distributed\"";
-    ICHECK(is_aiv_comm != static_cast<bool>(mc2)) << "Expected one mesh communication backend";
+    ICHECK(is_aiv_comm || static_cast<bool>(mc2)) << "Expected at least one mesh communication backend";
     ICHECK(!mc2 || kernel_mode_ == AscendKernelMode::kVector)
         << "MC2 requires one AIV";
     ICHECK(!incompatible_distributed)

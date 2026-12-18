@@ -17,6 +17,8 @@ import re
 import struct
 import time
 
+from ._host_library import host_library_path
+
 _P, _I, _U, _Q, _S = C.c_void_p, C.c_int32, C.c_uint32, C.c_uint64, C.c_size_t
 _OUT = C.POINTER(_P)
 
@@ -24,15 +26,20 @@ ROOT_INFO_BYTES = 4108
 INIT_TILING_BYTES = 64
 CC_TILING_BYTES = 512
 MAX_GM = 16
-# The device Launch mirrors {context, init_tiling, gm[16]}.
-_RECORD = struct.Struct(f"<{2 + MAX_GM}Q")
+RECORD_WORDS = 2 + MAX_GM
+MAX_WINDOWS = 16
+# The device Launch mirrors {context, init_tiling, gm[16], mesh Launch}.
+_RECORD = struct.Struct(f"<{RECORD_WORDS}Qii{MAX_WINDOWS * 'QQ16Q'}")
 RECORD_BYTES = _RECORD.size
+_ZEROS = (0,) * 15
 # Mc2CcKernelLaunch reads one fixed-size communication context.
 CONTEXT_BYTES = 408
 # ccResCtx + 40 is algInfo[0].offset; every prepared task owns one 16-byte entry.
 ALG_INFO_OFFSET = 40
 DEV_TYPE_950 = 5
 HOST_TO_DEVICE = 1
+DEVICE_TO_DEVICE = 3
+WINDOW_ALIGN = 32
 # CommEngine of hcomm_res_defs.h: the AICPU server the device template selects, and CCU.
 ENGINES = {"aicpu_ts": 2, "ccu": 5}
 # HcclCMDType, HcclReduceOp and HcclDataType of hccl_types.h.
@@ -159,6 +166,21 @@ class _Runtime:
         acquire.argtypes = (_P, C.c_uint8, _P, _OUT, C.POINTER(_U))
         acquire.restype = _U
         self.acquire = acquire
+        self._mesh_shim = None
+        self._mesh_windows = None
+
+    def windows(self, comm, rank, size):
+        if self._mesh_windows is None:
+            self._mesh_shim = C.CDLL(host_library_path())
+            fn = self._mesh_shim.tl_mesh_windows
+            fn.argtypes = (_P, _I, _I, C.POINTER(_Q), C.POINTER(_Q), C.POINTER(_Q), _P, _S)
+            fn.restype = _I
+            self._mesh_windows = fn
+        local, capacity, peers = _Q(), _Q(), (_Q * size)()
+        error = C.create_string_buffer(512)
+        if self._mesh_windows(comm, rank, size, C.byref(local), C.byref(capacity), peers, error, len(error)):
+            raise RuntimeError(f"rank {rank}: {error.value.decode(errors='replace')}")
+        return local.value, capacity.value, tuple(peers)
 
     def new_stream(self):
         stream = _P()
@@ -280,15 +302,20 @@ class HcclGroup:
 
 
 class Mc2Launch:
-    def __init__(self, session, record, flag=None):
+    def __init__(self, session, record, flag=None, copies=()):
         self.session, self.record, self.flag = session, record, flag
+        self._copies = tuple(copies)
 
     def wait(self):
         if self.session is None:
             return
-        _runtime().sync(self.session.compute)
+        runtime = _runtime()
+        runtime.sync(self.session.compute)
+        for dst, nbytes, src in self._copies:
+            if nbytes:
+                runtime.copy(dst, nbytes, src, nbytes, DEVICE_TO_DEVICE)
         self.session._release(self.record, self.flag)
-        self.session = self.record = self.flag = None
+        self.session = self.record = self.flag = self._copies = None
 
 
 def _log(message):
@@ -318,6 +345,8 @@ class Mc2Session:
         self._record_host = C.create_string_buffer(RECORD_BYTES)
         self._flag_host = C.create_string_buffer(bytes(8), 8)
         self._last_record = None
+        self._geometry = None
+        self._launch_count = 0
 
     def validate(self, artifact):
         if len(artifact.plan) != 1 or artifact.plan[0] not in COMMANDS:
@@ -361,6 +390,11 @@ class Mc2Session:
             tiling_device = self._upload(runtime, _tiling(*key))
             self._tilings[key] = tiling_device
 
+        self._launch_count += 1
+        mesh_windows, copies = self._stage_windows(runtime, artifact, tensors)
+        if artifact.window_params:
+            # Every rank must publish its input windows before any peer reads them.
+            self.group.barrier(f"mc2-window-{self._launch_count}")
         gm = [tensor.data_ptr() for tensor in tensors]
         # Blocks other than 0 spin on this flag until the initiating block finished its wait.
         flag_device = None
@@ -371,7 +405,14 @@ class Mc2Session:
         slots = gm + [0] * (MAX_GM - len(gm))
         if flag_device is not None:
             slots[MAX_GM - 1] = flag_device.value
-        payload = _RECORD.pack(ctx.value, tiling_device.value, *slots)
+        payload = _RECORD.pack(
+            ctx.value,
+            tiling_device.value,
+            *slots,
+            self.group.rank(),
+            self.group.size(),
+            *mesh_windows,
+        )
         # A pooled record that already holds these exact words needs no copy.
         record_key = (record_device.value, payload)
         if record_key != self._last_record:
@@ -399,7 +440,49 @@ class Mc2Session:
             0,
         )
         _log("submit done")
-        return Mc2Launch(self, record_device, flag_device)
+        return Mc2Launch(self, record_device, flag_device, copies)
+
+    def _stage_windows(self, runtime, artifact, tensors):
+        windows = [0] * (MAX_WINDOWS * 18)
+        params = artifact.window_params
+        if not params:
+            return windows, ()
+        rank, world = self.group.rank(), self.group.size()
+        if world > MAX_WINDOWS:
+            raise ValueError("MC2 mesh windows support at most 16 ranks")
+        if self._geometry is None:
+            self._geometry = runtime.windows(self.group.comm, rank, world)
+        base, capacity, peers = self._geometry
+        signals = set(artifact.signal_params)
+        remote = set(artifact.remote_params)
+        cursor = 0
+        placed = []
+        for index in sorted(params):
+            if index >= MAX_WINDOWS or index >= len(tensors):
+                raise ValueError("MC2 mesh window parameter out of range")
+            tensor = tensors[index]
+            nbytes = tensor.numel() * tensor.element_size()
+            offset = (cursor + WINDOW_ALIGN - 1) // WINDOW_ALIGN * WINDOW_ALIGN
+            if offset + nbytes > capacity:
+                raise ValueError("MC2 mesh window capacity exceeded")
+            cursor = offset + nbytes
+            row = [base + offset, nbytes]
+            for peer in range(MAX_WINDOWS):
+                if peer >= world:
+                    row.append(0)
+                elif peer == rank:
+                    row.append(1 if index in signals else 0)
+                else:
+                    row.append(peers[peer] + offset)
+            windows[index * 18 : (index + 1) * 18] = row
+            placed.append((index, offset, nbytes, tensor))
+        copies = []
+        for index, offset, nbytes, tensor in placed:
+            if nbytes:
+                runtime.copy(base + offset, nbytes, tensor.data_ptr(), nbytes, DEVICE_TO_DEVICE)
+            if index in remote:
+                copies.append((tensor.data_ptr(), nbytes, base + offset))
+        return windows, tuple(copies)
 
     def close(self):
         runtime = _runtime()

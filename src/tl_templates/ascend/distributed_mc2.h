@@ -3,6 +3,7 @@
 #include <adv_api/hccl/hccl.h>
 #include <adv_api/kernel_tiling.h>
 #include "dcache_bypass.h"
+#include "distributed_mesh_record.h"
 #include "kernel_operator.h"
 
 namespace tl::dist_v3 {
@@ -13,7 +14,10 @@ struct Launch {
   uint64_t context;
   uint64_t init_tiling;
   uint64_t gm[16];
+  ::tl::dist_mesh::Launch mesh;
 };
+static_assert(sizeof(::tl::dist_mesh::Launch) == 2312);
+static_assert(sizeof(Launch) == 2456);
 
 struct Region {
   uint32_t index;
@@ -22,10 +26,16 @@ struct Region {
   uint64_t count;
 };
 
+struct Remote {
+  Region region;
+  int32_t peer;
+};
+
 class Context {
 public:
-  __aicore__ explicit Context(__gm__ const Launch* launch)
+  __aicore__ explicit Context(__gm__ const Launch* launch, int world = 0)
       : launch_(launch), active_(AscendC::GetBlockIdx() == 0) {
+    Require(world == 0 || (launch_->mesh.world != 0 && launch_->mesh.world == world));
     // Only block 0 holds the HCCL handle and drives the collective.
     if (!active_)
       return;
@@ -39,8 +49,14 @@ public:
     Require(hccl_.GetRankDim() == TL_MC2_WORLD);
   }
 
-  __aicore__ int Rank() { return active_ ? hccl_.GetRankId() : 0; }
-  __aicore__ int WorldSize() { return TL_MC2_WORLD; }
+  __aicore__ int Rank() {
+    // The mesh Launch record carries the communicator rank to every block, so
+    // auxiliary AIV traffic on non-zero blocks addresses the same peer table.
+    return launch_->mesh.world ? launch_->mesh.rank : (active_ ? hccl_.GetRankId() : 0);
+  }
+  __aicore__ int WorldSize() const {
+    return launch_->mesh.world ? launch_->mesh.world : TL_MC2_WORLD;
+  }
 
   __aicore__ int32_t AllGather(Region x, Region y, AscendC::HcclDataType dtype, uint8_t k) {
     if (!active_)
@@ -129,10 +145,61 @@ public:
       hccl_.Finalize();
   }
 
+  // AIV window operations can be combined with MC2 tasks on the same rank.
+  template <typename T>
+  __aicore__ void Pull(Remote src, __ubuf__ T* dst) {
+    Require(src.peer >= 0 && src.peer < WorldSize() && src.peer != Rank());
+    auto gm = MeshAddress(src.region, src.peer);
+    uint64_t bytes = src.region.count * src.region.width;
+    Require(bytes && bytes <= UINT32_MAX && !(bytes % 32) &&
+            !(reinterpret_cast<uint64_t>(gm) % 32) &&
+            !(reinterpret_cast<uint64_t>(dst) % 32));
+    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ int8_t*>(dst),
+                         reinterpret_cast<__gm__ int8_t*>(gm),
+                         static_cast<uint32_t>(bytes));
+  }
+
+  __aicore__ uint64_t ReadSignal(Region slot) {
+    Require(IsSignal(slot) && slot.width == 8 && slot.count == 1);
+    return ::tl::read_gm_bypass_dcache(
+        reinterpret_cast<__gm__ uint64_t*>(MeshAddress(slot)));
+  }
+
+  __aicore__ void Poll(Region slot, uint64_t epoch) {
+    Require(IsSignal(slot) && slot.width == 8 && slot.count == 1 && epoch);
+    auto flag = reinterpret_cast<__gm__ uint64_t*>(MeshAddress(slot));
+    auto start = asc_get_system_cycle();
+    while (::tl::read_gm_bypass_dcache(flag) != epoch)
+      Require(asc_get_system_cycle() - start < 1000000000LL);
+  }
+
 private:
   __aicore__ static void Require(bool ok) {
     if (!ok)
       trap();
+  }
+
+  // The host marks alloc_signal in the unused self peer entry.
+  __aicore__ bool IsSignal(Region r) const {
+    Require(r.index < 16);
+    int rank = launch_->mesh.world ? launch_->mesh.rank : 0;
+    return launch_->mesh.windows[r.index].peer[rank] == 1;
+  }
+
+  __aicore__ GM_ADDR MeshAddress(Region r, int peer = -1) const {
+    Require(r.index < 16 && r.width != 0);
+    auto& window = launch_->mesh.windows[r.index];
+    uint64_t capacity = window.bytes / r.width;
+    Require(r.offset <= capacity && r.count <= capacity - r.offset);
+    uint64_t base = window.local;
+    if (peer != -1) {
+      int world = launch_->mesh.world ? launch_->mesh.world : TL_MC2_WORLD;
+      int rank = launch_->mesh.world ? launch_->mesh.rank : 0;
+      Require(peer >= 0 && peer < world && peer != rank);
+      base = window.peer[peer];
+      Require(base != 0);
+    }
+    return reinterpret_cast<GM_ADDR>(base + r.offset * r.width);
   }
 
   __aicore__ void SelectTiling() {
