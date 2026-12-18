@@ -14,6 +14,7 @@ from tvm import tirx
 SEND = 256
 MAX_SAMPLE_SEND_COUNT = 16_777_216
 PAD = 8
+BLOCKS = 28
 SYMBOL = "mc2_all_gather_kernel"
 BACKEND = "mc2_aicpu_ts"
 
@@ -33,13 +34,15 @@ def make_kernel(world_size, *, repeat=1):
         Output: T.Tensor((recv + 2 * PAD,), "float32"),
         Used: T.Tensor((recv,), "float32"),
     ):
-        with T.Kernel(1):
+        with T.Kernel(BLOCKS, mesh=(world_size,)) as (rank, bx):
             work = T.mc2_all_gather(
                 Input[PAD : PAD + SEND], Output[PAD : PAD + recv], world_size=world_size, repeat=repeat, commit=True
             )
             _wait_rounds(work, repeat)
-            for i in T.serial(recv):
-                Used[i] = Output[PAD + i] + T.float32(1)
+            for step in T.serial((recv + BLOCKS - 1) // BLOCKS):
+                i = step * BLOCKS + bx
+                if i < recv:
+                    Used[i] = Output[PAD + i] + T.float32(1)
 
     return main.with_attr("global_symbol", "mc2_all_gather")
 
@@ -61,7 +64,7 @@ def make_sample_kernel(world_size, send_count=SEND):
         Input: T.Tensor((send_count,), "float32"),
         Output: T.Tensor((send_count * world_size,), "float32"),
     ):
-        with T.Kernel(1):
+        with T.Kernel(BLOCKS, mesh=(world_size,)) as (rank, bx):
             work = T.mc2_all_gather(Input, Output, world_size=world_size, commit=True)
             T.mc2_wait(work)
 
@@ -73,7 +76,7 @@ def make_split_kernel(world_size):
 
     @T.prim_func
     def main(Input: T.Tensor((300,), "float32"), Output: T.Tensor((320 * world_size,), "float32")):
-        with T.Kernel(1):
+        with T.Kernel(BLOCKS, mesh=(world_size,)) as (rank, bx):
             work = T.mc2_all_gather(Input, Output, world_size=world_size, send_count=128, stride_count=320, repeat=2)
             T.mc2_commit(work)
             T.mc2_commit(work)
@@ -97,14 +100,17 @@ def make_deferred_kernel(world_size):
         Output: T.Tensor((recv + 2 * PAD,), "float32"),
         Used: T.Tensor((recv,), "float32"),
     ):
-        with T.Kernel(1):
+        with T.Kernel(BLOCKS, mesh=(world_size,)) as (rank, bx):
             work = T.mc2_all_gather(Used[:SEND], Output[PAD : PAD + recv], world_size=world_size)
-            for i in T.serial(SEND):
-                Used[i] = Input[PAD + i]
+            if bx == 0:
+                for i in T.serial(SEND):
+                    Used[i] = Input[PAD + i]
             T.mc2_commit(work)
             T.mc2_wait(work)
-            for i in T.serial(recv):
-                Used[i] = Output[PAD + i] + T.float32(1)
+            for step in T.serial((recv + BLOCKS - 1) // BLOCKS):
+                i = step * BLOCKS + bx
+                if i < recv:
+                    Used[i] = Output[PAD + i] + T.float32(1)
 
     return main.with_attr("global_symbol", "mc2_all_gather")
 
@@ -118,7 +124,7 @@ def make_dynamic_kernel():
         stride_count: T.int32,
         repeat: T.int32,
     ):
-        with T.Kernel(1):
+        with T.Kernel(BLOCKS, mesh=(3,)) as (rank, bx):
             work = T.mc2_all_gather(
                 Input, Output, world_size=3, send_count=send_count, stride_count=stride_count, repeat=repeat, commit=True
             )
@@ -176,7 +182,7 @@ def test_mc2_all_gather_preserves_rank_count(world_size):
     assert artifact.device_params == ("Input", "Output", "Used")
     assert artifact.symbol == SYMBOL
     source = artifact.source
-    assert source.count("tl_p0_context.AllGather<true>(") == 1
+    assert source.count("tl_dist_context.AllGather<true>(") == 1
     after_wait = source[source.index(".Wait(") : source.index(".Finish()")]
     assert "Used" in after_wait and "Output" in after_wait
 
@@ -186,7 +192,7 @@ def test_mc2_all_gather_preserves_rank_count(world_size):
 def test_two_argument_protocol_allows_extra_capacity(dtype, capacity):
     @T.prim_func
     def gather(src: T.Tensor((64,), dtype), dst: T.Tensor((capacity,), dtype)):
-        with T.Kernel(1):
+        with T.Kernel(BLOCKS, mesh=(2,)) as (rank, bx):
             work = T.mc2_all_gather(x=src, y=dst)
             T.mc2_commit(work)
             T.mc2_wait(work)
@@ -205,7 +211,7 @@ def test_two_argument_protocol_allows_extra_capacity(dtype, capacity):
 def test_minimum_split_capacity(count, stride, repeat, capacity):
     @T.prim_func
     def gather(src: T.Tensor((count * repeat,), "float32"), dst: T.Tensor((capacity,), "float32")):
-        with T.Kernel(1):
+        with T.Kernel(BLOCKS, mesh=(3,)) as (rank, bx):
             work = T.mc2_all_gather(src, dst, world_size=3, repeat=repeat, stride_count=stride, commit=True)
             _wait_rounds(work, repeat)
 
@@ -250,9 +256,9 @@ def test_split_keeps_registered_ops_and_order(monkeypatch):
     after = []
     verify = codegen.verify_mc2_protocol
 
-    def capture(body):
+    def capture(body, world):
         after.extend(mc2_calls(body))
-        verify(body)
+        return verify(body, world)
 
     monkeypatch.setattr(codegen, "verify_mc2_protocol", capture)
     artifact = codegen.export_source(func, backend=BACKEND)
@@ -260,7 +266,7 @@ def test_split_keeps_registered_ops_and_order(monkeypatch):
     assert artifact.device_params == ("Input", "Output")
     source = artifact.source
     assert "GatherLayout{(uint32_t)3, (uint64_t)128, (uint64_t)320, (uint64_t)2}" in source
-    assert source.count("tl_p0_context(tl_p0_launch)") == source.count(".Finish()") == 1
+    assert source.count("tl::dist_v3::Context tl_dist_context(tl_dist_launch") == source.count(".Finish()") == 1
     expected = [".AllGather(", ".Commit(", ".Commit(", ".AllGather<true>(", ".Wait(", ".Wait(", ".Wait(", ".Finish()"]
     cursor = 0
     for call in expected:
@@ -270,7 +276,7 @@ def test_split_keeps_registered_ops_and_order(monkeypatch):
 def test_p0_rejects_unfinished_rounds():
     @T.prim_func
     def gather(src: T.Tensor((64,), "float32"), dst: T.Tensor((128,), "float32")):
-        with T.Kernel(1):
+        with T.Kernel(BLOCKS, mesh=(2,)) as (rank, bx):
             work = T.mc2_all_gather(src, dst, repeat=2)
             T.mc2_commit(work)
             T.mc2_wait(work)
@@ -282,7 +288,7 @@ def test_p0_rejects_unfinished_rounds():
 def test_reject_conditional_request():
     @T.prim_func
     def gather(src: T.Tensor((64,), "float32"), dst: T.Tensor((128,), "float32"), enabled: T.int32):
-        with T.Kernel(1):
+        with T.Kernel(BLOCKS, mesh=(2,)) as (rank, bx):
             if enabled > 0:
                 work = T.mc2_all_gather(src, dst, commit=True)
                 T.mc2_wait(work)
@@ -294,7 +300,7 @@ def test_reject_conditional_request():
 def test_reject_out_of_order_wait():
     @T.prim_func
     def gather(src: T.Tensor((64,), "float32"), dst: T.Tensor((128,), "float32")):
-        with T.Kernel(1):
+        with T.Kernel(BLOCKS, mesh=(2,)) as (rank, bx):
             first = T.mc2_all_gather(src[:32], dst[:64], commit=True)
             second = T.mc2_all_gather(src[32:64], dst[64:128], commit=True)
             T.mc2_wait(second)
@@ -307,7 +313,7 @@ def test_reject_out_of_order_wait():
 def test_reject_mismatched_dynamic_wait_count():
     @T.prim_func
     def gather(src: T.Tensor((64,), "float32"), dst: T.Tensor((128,), "float32"), repeat: T.int32):
-        with T.Kernel(1):
+        with T.Kernel(BLOCKS, mesh=(2,)) as (rank, bx):
             work = T.mc2_all_gather(src, dst, send_count=16, repeat=repeat, commit=True)
             for _ in T.serial(repeat + 1):
                 T.mc2_wait(work)
@@ -319,7 +325,7 @@ def test_reject_mismatched_dynamic_wait_count():
 def test_reject_interleaved_wait_loops():
     @T.prim_func
     def gather(src: T.Tensor((64,), "float32"), dst: T.Tensor((256,), "float32"), repeat: T.int32):
-        with T.Kernel(1):
+        with T.Kernel(BLOCKS, mesh=(2,)) as (rank, bx):
             first = T.mc2_all_gather(src, dst[0:128], send_count=16, repeat=repeat, commit=True)
             second = T.mc2_all_gather(src, dst[128:256], send_count=16, repeat=repeat, commit=True)
             for _ in T.serial(repeat):
@@ -333,7 +339,7 @@ def test_reject_interleaved_wait_loops():
 def test_deferred_dynamic_commit_wait_loop():
     @T.prim_func
     def gather(src: T.Tensor((64,), "float32"), dst: T.Tensor((128,), "float32"), repeat: T.int32):
-        with T.Kernel(1):
+        with T.Kernel(BLOCKS, mesh=(2,)) as (rank, bx):
             work = T.mc2_all_gather(src, dst, send_count=16, repeat=repeat)
             for _ in T.serial(repeat):
                 T.mc2_commit(work)
@@ -351,8 +357,8 @@ def test_deferred_input_and_consumer_remain_in_order():
     commit = source.index(".Commit(")
     wait = source.index(".Wait(")
     assert prepare < commit < wait
-    assert "Input[" in source[prepare:commit] and "Used" in source[prepare:commit]
-    assert "Output[" in source[wait:] and "Used" in source[wait:]
+    assert "Input" in source[prepare:commit] and "Used" in source[prepare:commit]
+    assert "Output" in source[wait:] and "Used" in source[wait:]
 
 
 def test_runtime_counts_reach_device_layout_before_narrowing():
@@ -361,7 +367,7 @@ def test_runtime_counts_reach_device_layout_before_narrowing():
     source = artifact.source
     layout = source.split("GatherLayout{", 1)[1].split("}", 1)[0]
     for parameter in ("send_count", "stride_count", "repeat"):
-        assert f"((uint64_t){parameter})" in layout
+        assert f"tl::checked_control_value({parameter})" in layout
     assert "static_cast<uint64_t>(300)" in source and "static_cast<uint64_t>(960)" in source
     assert source.index("AllGather<true>") < source.index("for (") < source.index(".Wait(")
 
@@ -391,7 +397,7 @@ def test_upstream_sample_pair_compiles_to_aibin(tmp_path, send_count):
         assert binary[:4] == b"\x7fELF" and binary[16:18] == b"\x02\x00"
     assert (tmp_path / "sample.txt").read_text(encoding="ascii") == f"2 {send_count}\n"
     source = (tmp_path / "tilelang.asc").read_text(encoding="utf-8")
-    assert source.count("tl_p0_context.AllGather<true>(") == 1
+    assert source.count("tl_dist_context.AllGather<true>(") == 1
     assert "Used" not in source
     assert f"(uint64_t){send_count}," in source
     reference = (tmp_path / "ascendc.asc").read_text(encoding="utf-8")
