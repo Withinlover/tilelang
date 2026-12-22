@@ -1,18 +1,20 @@
-"""Compile, launch and validate the two-rank MC2 AllReduce mixed with rank, remote, copy and UB ops."""
+"""MC2 AllReduce mixed export, protocol and device binary checks."""
 
 import argparse
 import importlib
 import time
+from pathlib import Path
 
-import numpy as np
-
-from tilelang.ascend import distributed as dist
+import pytest
 from tilelang.ascend import language as T
+from tilelang.ascend.distributed import codegen
+from tilelang.contrib import bisheng
 
 RANKS = 2
 N = 1024  # float32 elements per rank
 BLOCKS = 28  # local AIV blocks: block 0 drives MC2, every block owns a slice of the epilogue
 CHUNK = 8  # float32 elements per copy: a remote T.copy needs 32-byte aligned offsets and size
+BACKEND = "mc2_aicpu_ts"
 
 
 def make_mc2_all_reduce_mixed(*, n=N, ranks=RANKS):
@@ -91,6 +93,7 @@ def reference(partials, biases):
 
 
 def check_all_reduce_mixed(group, engine, n):
+    import numpy as np
     import torch
 
     rank, size = group.rank(), group.size()
@@ -100,6 +103,8 @@ def check_all_reduce_mixed(group, engine, n):
     partials = [rng.integers(-8, 9, (n,)).astype(np.float32) for _ in range(size)]
     biases = [rng.integers(-5, 6, (n,)).astype(np.float32) for _ in range(size)]
     expected = reference(partials, biases)
+
+    from tilelang.ascend import distributed as dist
 
     device = f"npu:{torch.npu.current_device()}"
     partial = torch.from_numpy(partials[rank]).to(device)
@@ -120,7 +125,85 @@ def check_all_reduce_mixed(group, engine, n):
     np.testing.assert_array_equal(reduced.cpu().numpy(), sum(partials))
     counts = count.cpu().numpy()
     assert not counts.any(), counts
-    print(f"rank={rank} MC2 AllReduce mixed PASS ({n} exact FP32 elements)", flush=True)
+    print(f"rank={rank} MC2 AllReduce mixed PASS ({n} FP32 elements)", flush=True)
+
+
+def compile_artifact(artifact, path):
+    path.with_suffix(".asc").write_text(artifact.source, encoding="utf-8")
+    return codegen.compile_device(artifact, path_target=path)
+
+
+def require_mc2_sdk():
+    home = bisheng.get_cann_home()
+    if not home or not Path(home, "asc/include/adv_api/hccl/hccl.h").is_file():
+        pytest.skip("Requires an Ascend C SDK with the MC2 HCCL kernel API")
+
+
+def test_mc2_all_reduce_mixed_export_preserves_layout():
+    artifact = codegen.export_source(make_mc2_all_reduce_mixed(n=256), backend=BACKEND)
+    assert artifact.device_params == ("Bias", "Count", "Out", "Partial", "Reduced")
+    assert artifact.symbol == "mc2_all_reduce_mixed_256_kernel"
+    source = artifact.source
+    assert source.count("tl_dist_context.AllReduce(") == 1
+    assert "AscendC::HCCL_DATA_TYPE_FP32" in source
+    assert "AscendC::HCCL_REDUCE_SUM" in source
+    assert source.count("tl::dist_v3::Context tl_dist_context(tl_dist_launch") == source.count(".Finish()") == 1
+
+
+def test_overlap_and_epilogue_order():
+    source = codegen.export_source(make_mc2_all_reduce_mixed(n=256), backend=BACKEND).source
+    prepare = source.index("tl_dist_context.AllReduce(")
+    commit = source.index("tl_dist_context.Commit(")
+    wait = source.index("tl_dist_context.Wait(")
+    finish = source.index("tl_dist_context.Finish()")
+    assert prepare < commit < wait < finish
+    overlap = source[commit:wait]
+    assert "Partial" in overlap and "Bias" in overlap and "Out" in overlap
+    assert "Reduced" not in overlap
+    epilogue = source[wait:finish]
+    assert "Reduced" in epilogue and "Out" in epilogue
+
+
+def test_repeat_requires_matching_commits_and_waits():
+    @T.prim_func
+    def matched(Partial: T.Tensor((256,), "float32"), Reduced: T.Tensor((256,), "float32")):
+        with T.Kernel(BLOCKS, mesh=(2,)) as (rank, bx):
+            work = T.mc2_all_reduce(Partial, Reduced, op="sum", repeat=2)
+            T.mc2_commit(work)
+            T.mc2_commit(work)
+            T.mc2_wait(work)
+            T.mc2_wait(work)
+
+    source = codegen.export_source(matched, backend=BACKEND).source
+    assert source.count(".Commit(") == 2
+    assert source.count(".Wait(") == 2
+
+    @T.prim_func
+    def unfinished(Partial: T.Tensor((256,), "float32"), Reduced: T.Tensor((256,), "float32")):
+        with T.Kernel(BLOCKS, mesh=(2,)) as (rank, bx):
+            work = T.mc2_all_reduce(Partial, Reduced, op="sum", repeat=2)
+            T.mc2_commit(work)
+            T.mc2_wait(work)
+
+    with pytest.raises(ValueError, match="every round"):
+        codegen.export_source(unfinished, backend=BACKEND)
+
+
+def test_reject_invalid_rank_count():
+    with pytest.raises(ValueError, match="two ranks"):
+        make_mc2_all_reduce_mixed(n=256, ranks=3)
+    with pytest.raises(ValueError, match="positive"):
+        make_mc2_all_reduce_mixed(n=0)
+    with pytest.raises(ValueError, match="multiple of 8"):
+        make_mc2_all_reduce_mixed(n=250)
+
+
+def test_mc2_all_reduce_mixed_compiles_to_aibin(tmp_path):
+    require_mc2_sdk()
+    artifact = codegen.export_source(make_mc2_all_reduce_mixed(n=256), backend=BACKEND)
+    binary = compile_artifact(artifact, tmp_path / "kernel.aibin")
+    assert binary[:4] == b"\x7fELF" and binary[16:18] == b"\x02\x00"
+    assert (tmp_path / "kernel.asc").read_text(encoding="utf-8").count("tl_dist_context.AllReduce(") == 1
 
 
 def load_group(spec):
@@ -147,6 +230,8 @@ def main():
     args = parser.parse_args()
     if args.n <= 0:
         parser.error("select a positive element count")
+    if args.n % CHUNK:
+        parser.error(f"select an element count that is a multiple of {CHUNK}")
     run(args.engine, args.n, args.group)
 
 
