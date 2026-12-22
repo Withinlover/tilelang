@@ -18,7 +18,7 @@ class AivCommKernel:
     blocks: int
     device_params: tuple[str, ...]
     window_params: tuple[int, ...]
-    invoke: Callable = field(repr=False)
+    invoke: Callable | None = field(repr=False)
     # (name, shape, dtype) triples in original DSL parameter order.
     _parameters: tuple
     _remote: frozenset[str]
@@ -41,11 +41,42 @@ class AivCommKernel:
         raise ValueError("Provide a bound rank or standalone mesh")
 
 
-def _build_aiv_comm_kernel(func, source, invoke):
-    """Build a kernel with explicit AIV communication in the original DSL argument order."""
+@dataclass(frozen=True, eq=False, kw_only=True)
+class Mc2Kernel(AivCommKernel):
+    """An ordinary distributed image with an additional collective task plan."""
+
+    source: object
+    binary: bytes = field(repr=False)
+    scalar_types: tuple = ()
+
+    @property
+    def write_tasks(self):
+        return self.source.plan.count("mc2_all_to_all_v_write")
+
+    @property
+    def params(self):
+        return self._parameters
+
+    def __call__(self, *args, ctx=None, stream=None):
+        from . import Mc2Context, _lock
+
+        if not isinstance(ctx, Mc2Context):
+            return super().__call__(*args, ctx=ctx, stream=stream)
+        if stream is not None:
+            raise ValueError("The framework MC2 session owns the stream")
+        with _lock:
+            return ctx.launch(self, args)
+
+
+def build_distributed_kernel(func, source, invoke=None):
+    """Map DSL arguments for an AIV host callable or an MC2 device image."""
+    mc2 = source.backend.startswith("mc2_")
     specs = []
     for p in func.params:
         if p not in func.buffer_map:
+            if mc2 and str(p.dtype) in ("int32", "uint32", "int64", "uint64"):
+                specs.append((p.name, (), str(p.dtype)))
+                continue
             raise ValueError("Only static buffer parameters are supported by AIV communication kernels")
         buf = func.buffer_map[p]
         name, dtype = buf.name, str(buf.dtype)
@@ -61,63 +92,41 @@ def _build_aiv_comm_kernel(func, source, invoke):
             raise ValueError("Expected a supported mesh dtype with positive static dimensions")
         specs.append((name, shape, dtype))
     order = source.device_params
-    if not 1 <= len(specs) <= _MAX_PARAMS or len(order) != len(specs) or len(set(order)) != len(order) or set(order) != {p[0] for p in specs}:
+    if (
+        not 1 <= len(specs) <= _MAX_PARAMS
+        or len(order) != len(specs)
+        or len(set(order)) != len(order)
+        or set(order) != {p[0] for p in specs}
+    ):
         raise ValueError("Cannot map the original buffers to the device ABI")
-    if not source.remote_params or not set(source.remote_params).issubset(source.window_params):
+    if (not mc2 and not source.remote_params) or not set(source.remote_params).issubset(source.window_params):
         raise ValueError("Expected compiler-identified remote windows")
     remote = frozenset(order[i] for i in source.remote_params)
-    return AivCommKernel(
-        source.mesh_shape,
-        source.blocks,
-        order,
-        source.window_params,
-        invoke,
-        tuple(specs),
-        remote,
-        source.mixed,
+    common = dict(
+        mesh_shape=source.mesh_shape,
+        blocks=source.blocks,
+        device_params=order,
+        window_params=source.window_params,
+        _parameters=tuple(specs),
+        _remote=remote,
+        _mixed=source.mixed,
         protocols=source.protocols,
         _signals=source.signal_params,
         _zeros=source.zero_params,
         lanes=source.lanes,
     )
+    if not mc2:
+        if invoke is None:
+            raise ValueError("AIV kernels require a host callable")
+        return AivCommKernel(invoke=invoke, **common)
 
-
-@dataclass(frozen=True, eq=False)
-class Mc2Kernel:
-    """Device code and static communication requirements, independent of a session."""
-
-    source: object
-    binary: bytes
-    params: tuple
-
-    def __call__(self, *args, ctx=None, stream=None):
-        from . import Mc2Context, _lock
-
-        if not isinstance(ctx, Mc2Context):
-            raise ValueError("Provide an MC2 context")
-        if stream is not None:
-            raise ValueError("The framework MC2 session owns the stream")
-        with _lock:
-            return ctx.launch(self, args)
-
-
-def _build_mc2_kernel(func, source):
     from .codegen import compile_device
 
-    params = []
-    for key in func.params:
-        if key not in func.buffer_map:
-            raise TypeError("MC2 expects static GM tensors")
-        buf = func.buffer_map[key]
-        dims = tuple(int(n) for n in buf.shape)
-        if (
-            not dims
-            or min(dims) < 1
-            or int(buf.elem_offset)
-            or (buf.strides and tuple(map(int, buf.strides)) != tuple(prod(dims[i + 1 :]) for i in range(len(dims))))
-        ):
-            raise ValueError("MC2 expects compact, positive, zero-offset tensor parameters")
-        params.append((buf.name, dims, str(buf.dtype)))
-    if len(params) != len(source.device_params) or set(source.device_params) != {p[0] for p in params}:
-        raise ValueError("Cannot map MC2 arguments to the device ABI")
-    return Mc2Kernel(source, bytes(compile_device(source)), tuple(params))
+    scalars = {name: dtype for name, shape, dtype in specs if not shape}
+    return Mc2Kernel(
+        invoke=None,
+        source=source,
+        binary=bytes(compile_device(source)),
+        scalar_types=tuple(scalars.get(name) for name in order) if scalars else (),
+        **common,
+    )

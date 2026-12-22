@@ -7,7 +7,7 @@ from pathlib import Path
 from tvm import runtime, tirx
 from tvm_ffi import use_raw_stream
 
-from tilelang.ascend.distributed._kernel import _build_aiv_comm_kernel, _build_mc2_kernel
+from tilelang.ascend.distributed._kernel import build_distributed_kernel
 from tilelang.ascend.distributed.codegen import DistributedArtifact, DistributedSource
 from tilelang.engine.param import KernelParam
 from tilelang.jit.adapter.base import BaseKernelAdapter
@@ -43,19 +43,19 @@ def bind_aiv_call(func, source, adapter: BaseKernelAdapter, backend: str):
     else:
         raise ValueError(f"Unsupported Ascend communication execution backend: {backend}")
 
-    return _build_aiv_comm_kernel(func, source, invoke)
+    return build_distributed_kernel(func, source, invoke=invoke)
 
 
 class Mc2KernelAdapter(BaseKernelAdapter):
-    """The framework's MC2 session owns tiling and launch of the raw AIBIN."""
+    """Submit the AIBIN through the MC2 runtime selected by the caller's context."""
 
     def __init__(self, func, artifact):
         self._kernel_source = artifact.kernel_source
-        self.kernel = _build_mc2_kernel(func, artifact.communication)
+        self.kernel = build_distributed_kernel(func, artifact.communication)
         super().__init__(artifact.host_mod, artifact.params, None)
 
     def get_host_source(self):
-        # The framework launches MC2 directly, so only the host IR is available.
+        # MC2 submits the device image directly, so only the host IR is available.
         return str(self.mod)
 
     def get_kernel_source(self, kernel_only=True):

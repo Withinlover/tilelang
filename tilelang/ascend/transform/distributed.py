@@ -1,5 +1,7 @@
 """Preserve mesh regions and communication order through Ascend lowering."""
 
+from math import prod
+
 from tvm import ir, tirx
 
 PRESERVE_ORDER = "tl.distributed.preserve_order"
@@ -16,6 +18,12 @@ def _op_name(node):
 
 def _name(node):
     return _op_name(node).removeprefix(_PREFIX)
+
+
+def _mc2_world_arg(name):
+    # Fixed layouts end with ranks/count/stride/repeat/commit. Variable
+    # layouts supply tables instead and window writes have one round.
+    return {"mc2_all_to_all_varlen": -3, "mc2_all_to_all_v_write": -2}.get(name, -5)
 
 
 def _lower_region(arg, *, remotely_mutable=False):
@@ -61,6 +69,11 @@ def prepare_distributed(func, _mod, _ctx):
         detected = True
         mutates_remotely = name in {"tl.distributed.v3_poll", "tl.distributed.v3_read_signal"}
         args = [_lower_region(arg, remotely_mutable=mutates_remotely) for arg in node.args]
+        if name.startswith("tl.distributed.mc2_") and name not in {"tl.distributed.mc2_commit", "tl.distributed.mc2_wait"}:
+            index = _mc2_world_arg(name.removeprefix(_PREFIX))
+            if isinstance(args[index], tirx.IntImm) and args[index].value == 0:
+                world = prod(int(n) for n in func.attrs["tl.distributed.mesh_shape"])
+                args[index] = tirx.const(world, "uint32")
         if all(a.same_as(b) for a, b in zip(args, node.args)):
             return None
         return tirx.Call(node.dtype, node.op, args, node.annotations, node.span)
@@ -89,9 +102,9 @@ def has_distributed_calls(func):
 def add_launch_record(mod):
     """Expose the rank-local GM record to both host wrappers before ABI lowering.
 
-    The runtime has checked all static buffers and supplies their device
-    addresses. Keep the user's parameter order on the host and let the split
-    call carry the permutation to device order.
+    The runtime supplies checked device addresses and MC2 scalar values.
+    Keep DSL order on the host and let the split call carry the permutation
+    to device order.
     """
     devices = {gv for gv, func in mod.functions.items() if isinstance(func, tirx.PrimFunc) and has_distributed_calls(func)}
     for gv, func in list(mod.functions.items()):
@@ -107,8 +120,6 @@ def add_launch_record(mod):
                     return tirx.Call(call.dtype, call.op, [*call.args, record], call.annotations, span=call.span)
 
             body = tirx.stmt_functor.ir_transform(func.body, None, append_record, ["tirx.Call"])
-            if any(p not in func.buffer_map for p in func.params):
-                raise ValueError("Distributed kernels require static buffer parameters")
-            pointers = [func.buffer_map[p].data for p in func.params]
-            mod.update_func(gv, tirx.PrimFunc([*pointers, record], body, func.ret_type, {}, func.attrs, func.span))
+            args = [func.buffer_map[p].data if p in func.buffer_map else p for p in func.params]
+            mod.update_func(gv, tirx.PrimFunc([*args, record], body, func.ret_type, {}, func.attrs, func.span))
     return mod
