@@ -279,7 +279,7 @@ In both paths `ordered` contains the local tensors and integer arguments in devi
 
 For adapters that submit the AIBIN, append a GM pointer to the [launch record](../../../src/tl_templates/ascend/distributed_mc2.h) after the device arguments. Tiling uses 64 bytes plus 512 bytes per preparation. A pure single-block MC2 kernel without window writes can use the 144-byte prefix with context, tiling pointer and 16 argument slots. The full record has a counter pointer at byte 144 and the mesh at byte 152, followed at byte 416 by the peer table and any CommRW data. For multi-block launches or window writes, supply a fresh zeroed array of `blocks + 1` 64-bit counters for completion and producer arrivals.
 
-For window writes, reserve scratch immediately after the counters. Round the start address up to 64 bytes and reserve `round_up(32 * world_size, 64)` bytes per write. The device packs two rows of byte counts and two rows of offsets for CCU into this area. The two public tables remain independent. See [the launch record helpers](../../../tilelang/ascend/distributed/_aiv_runtime.py) for allocation and initialization.
+For window writes, reserve scratch immediately after the counters. Round the start address up to 64 bytes and reserve `round_up(32 * world_size, 64)` bytes per write. The device packs two rows of byte counts and two rows of offsets for CCU into this area. The two public tables remain independent. See [the launch record helpers](../../../tilelang/ascend/distributed/_mc2_runtime.py) for allocation and initialization.
 
 ## MegaMoE EP2 with a borrowed UB_MEM mapping
 

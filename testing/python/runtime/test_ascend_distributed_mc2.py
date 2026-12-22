@@ -13,7 +13,7 @@ import pytest
 import tilelang
 from tilelang.ascend import distributed as dist
 from tilelang.ascend import language as T
-from tilelang.ascend.distributed import _aiv_runtime, _mc2_service, _mesh, codegen
+from tilelang.ascend.distributed import _mc2_service, _mesh, _runtime, codegen
 from tilelang.testing import without_kernel_cache
 
 
@@ -258,7 +258,7 @@ def test_mc2_rank_scalar_abi_and_inflight_records(monkeypatch):
     native, g = Native(), group()
     _mock_mc2_binary(native)
     native.write_record, native.copy = Mock(), Mock()
-    monkeypatch.setattr(_aiv_runtime, "_Native", lambda _: native)
+    monkeypatch.setattr(_runtime, "_Native", lambda _: native)
     monkeypatch.setattr(codegen, "compile_device", lambda _: b"binary")
     g.bind_tilelang_mc2 = Mock()
     session = g.bind_tilelang_mc2.return_value

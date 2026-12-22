@@ -59,7 +59,7 @@ class Transport:
 
     def __init__(self, group, kernels):
         import torch
-        from tilelang.ascend.distributed._aiv_runtime import _Native
+        from tilelang.ascend.distributed._runtime import _Native
 
         self.rank = rank = group.rank()
         device = torch.device("npu", rank)

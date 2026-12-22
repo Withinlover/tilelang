@@ -10,6 +10,7 @@ import pytest
 import tilelang
 from tilelang.ascend import distributed as dist
 from tilelang.ascend.distributed import _aiv_runtime as aiv_runtime
+from tilelang.ascend.distributed import _runtime as runtime
 
 
 class Native:
@@ -111,7 +112,7 @@ def kernel(native):
 @pytest.fixture
 def native(monkeypatch):
     fake = Native()
-    monkeypatch.setattr(aiv_runtime, "_Native", lambda _: fake)
+    monkeypatch.setattr(runtime, "_Native", lambda _: fake)
     yield fake
     fake.device_id = 5
     for context in tuple(dist._bindings):
