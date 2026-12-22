@@ -52,10 +52,6 @@ class _Native:
             ("alloc", "aclrtMalloc", (_OUT, _S, _I)),
             ("free", "aclrtFree", (_P,)),
             ("copy", "aclrtMemcpy", (_P, _S, _P, _S, _I)),
-            ("load", "aclrtBinaryLoadFromData", (_P, _S, _P, _OUT)),
-            ("unload", "aclrtBinaryUnLoad", (_P,)),
-            ("function", "aclrtBinaryGetFunction", (_P, C.c_char_p, _OUT)),
-            ("submit", "aclrtLaunchKernelWithHostArgs", (_P, _U, _P, _P, _P, _S, _P, _S)),
         ):
             setattr(self, short, _bind(acl, name, *types))
         self.comm_init = _bind(hccl, "HcclCommInitAll", _U, C.POINTER(_I), _OUT)
@@ -172,15 +168,10 @@ def _write_rank_record(native, ptr, kernel, rank, size, regions):
     locals_, bytes_, peers = (_Q * count)(), (_Q * count)(), (_Q * (count * size))()
     for i, local, nbytes, mapped, signal in regions:
         locals_[i], bytes_[i] = local, nbytes
-        if kernel._plan and signal:
+        if signal:
             peers[i * size + rank] = 1
         if kernel.device_params[i] in kernel._remote:
             for peer, base in enumerate(mapped):
                 if peer != rank:
                     peers[i * size + peer] = base
     native.write_record(ptr, rank, size, count, locals_, bytes_, peers)
-
-
-def _submit_rank(native, fn, blocks, stream, pointers, record):
-    values = (_P * (len(pointers) + 1))(*pointers, record)
-    native.submit(fn, blocks, stream, None, values, C.sizeof(values), None, 0)

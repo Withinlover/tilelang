@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from math import prod
 
@@ -13,40 +14,39 @@ _DTYPES = {"float32", "int32", "float16", "bfloat16", "uint64"}
 class AivCommKernel:
     """Compiled kernel with explicit AIV communication over UB_MEM, UB_CTP or both."""
 
-    symbol: str
     mesh_shape: tuple[int, ...]
     blocks: int
     device_params: tuple[str, ...]
     window_params: tuple[int, ...]
-    _binary: bytes = field(repr=False)
+    invoke: Callable = field(repr=False)
     # (name, shape, dtype) triples in original DSL parameter order.
     _parameters: tuple
     _remote: frozenset[str]
     _mixed: bool
     protocols: tuple[str, ...] = ("ub_mem",)
-    _plan: tuple = ()
     _signals: tuple = ()
     _zeros: tuple = ()
     lanes: int = 1
 
-    def dump_plan(self):
-        """Static sites before control flow expansion, not dynamic invocation counts."""
-        return dict(
-            protocols=self.protocols,
-            blocks=self.blocks,
-            mixed=self._mixed,
-            operations=self._plan,
-            lanes=self.lanes if "ub_ctp" in self.protocols else 0,
-            comm_workspace_bytes=512 if "ub_ctp" in self.protocols else 0,
-            waits=tuple(op for op in self._plan if op in {"drain", "wait_until"}),
-            explicit_commits=sum(op == "commit" for op in self._plan),
-        )
+    def __call__(self, *args, ctx=None, stream=None, mesh=None):
+        from ._mesh import MeshContext
+        from ._rank import RankContext
+
+        if ctx is not None and mesh is not None:
+            raise TypeError("Specify ctx or mesh, not both")
+        if mesh is not None:
+            ctx = mesh
+        if isinstance(ctx, RankContext):
+            return ctx.launch(self, args, stream)
+        if isinstance(ctx, MeshContext):
+            if stream is not None:
+                raise ValueError("The mesh backend uses owned streams")
+            return ctx._launch(self, args)
+        raise ValueError("Provide a bound rank or standalone mesh")
 
 
-def _build_aiv_comm_kernel(func, source):
+def _build_aiv_comm_kernel(func, source, invoke):
     """Build a kernel with explicit AIV communication in the original DSL argument order."""
-    from .codegen import compile_device
-
     specs = []
     for p in func.params:
         if p not in func.buffer_map:
@@ -70,21 +70,16 @@ def _build_aiv_comm_kernel(func, source):
     if not source.remote_params or not set(source.remote_params).issubset(source.window_params):
         raise ValueError("Expected compiler-identified remote windows")
     remote = frozenset(order[i] for i in source.remote_params)
-    binary = bytes(compile_device(source))
-    if len(binary) < 64 or binary[:6] != b"\x7fELF\x02\x01" or binary[16:18] != b"\x02\x00":
-        raise ValueError("Expected an executable little-endian AIBIN")
     return AivCommKernel(
-        source.symbol,
         source.mesh_shape,
         source.blocks,
         order,
         source.window_params,
-        binary,
+        invoke,
         tuple(specs),
         remote,
         source.mixed,
         protocols=source.protocols,
-        _plan=source.plan,
         _signals=source.signal_params,
         _zeros=source.zero_params,
         lanes=source.lanes,
@@ -98,6 +93,16 @@ class Mc2Kernel:
     source: object
     binary: bytes
     params: tuple
+
+    def __call__(self, *args, ctx=None, stream=None, mesh=None):
+        from . import Mc2Context, _lock
+
+        if not isinstance(ctx, Mc2Context) or mesh is not None:
+            raise ValueError("Provide an MC2 context")
+        if stream is not None:
+            raise ValueError("The framework MC2 session owns the stream")
+        with _lock:
+            return ctx.launch(self, args)
 
 
 def _build_mc2_kernel(func, source):

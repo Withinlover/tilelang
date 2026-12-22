@@ -3,8 +3,8 @@
 import argparse
 import os
 
-from examples.ascend.distributed_v3.ub_mem_add import ROWS, WIDTH, ub_mem_add
-from examples.ascend.distributed_v3.ub_mem_add import pull_add as pull_add
+import tilelang
+from examples.ascend.distributed_v3.ub_mem_add import ROWS, WIDTH, pull_add
 from tilelang.ascend import distributed as dist
 
 
@@ -51,7 +51,7 @@ def main():
         group = distributed.group.WORLD
         if group.size() != 2:
             raise ValueError("Run with two local workers")
-        kernel = ub_mem_add()
+        kernel = tilelang.compile(pull_add, target="ascend")
         symm = deep_gemm.SymmBuffer(group, 96, 64, 6, 5120, 2304, num_shared_experts=1)
         try:
             run(group, symm, kernel)

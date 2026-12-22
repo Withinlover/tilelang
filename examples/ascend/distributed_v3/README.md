@@ -16,7 +16,7 @@ For inference integration, start with the two-worker example. Each process submi
 
 ## Bind an existing group and symmetric tensor
 
-The [two-worker example](framework_pull_add.py) reuses the [standalone peer add](ub_mem_add.py). Each worker calls `ub_mem_add()` once and launches the resulting kernel twice on its current stream.
+Both peer-add examples use the same `pull_add` PrimFunc. The [standalone example](ub_mem_add.py) calls the decorated `ub_mem_add()` factory and invokes the resulting kernel directly. In the [two-worker example](framework_pull_add.py), each worker uses `tilelang.compile()` once and submits the kernel twice with `dist.launch()` on its current stream.
 
 Use a dav-3510 build with `USE_ASCEND=ON` and `TILELANG_ASCEND_DISTRIBUTED_HOST=ON`, two connected NPUs, Torch NPU with HCCL, and the DeepGEMM-Ascend `SymmBuffer` API used by DeepInfer. Each worker needs a compatible CANN compiler for JIT compilation and the matching HCCL runtime for execution. If you use separate SDK installations, restore the runtime's library and kernel paths before creating the symmetric buffer.
 
@@ -33,10 +33,11 @@ ASCEND_RT_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc-per-node=2 \
 In an existing worker, keep its process group, device, stream and allocation. For a contiguous FP32 input `x[4, 64]` and a local FP32 output `y[4, 64]`, the integration is
 
 ```python
-from examples.ascend.distributed_v3.ub_mem_add import ub_mem_add
+import tilelang
+from examples.ascend.distributed_v3.ub_mem_add import pull_add
 from tilelang.ascend import distributed as dist
 
-kernel = ub_mem_add()
+kernel = tilelang.compile(pull_add, target="ascend")
 # Each address points at the start of x as seen by this NPU.
 ctx = dist.bind(group=group, mesh_shape=kernel.artifact.communication.mesh_shape)
 window = dist.bind_window(ctx, x, peer_ptrs=peer_ptrs, owner=symm)
@@ -78,7 +79,7 @@ done
 
 ### Compile once with the lazy JIT
 
-Each standalone example defines an outer `@tilelang.jit(target="ascend", execution_backend="distributed")` function that returns an inner `@T.prim_func`. Calling the outer function returns a `JITKernel`. The [shared driver](_mesh_example.py) reads the kernel's communication requirements before it creates the mesh.
+Each standalone example defines an outer `@tilelang.jit(target="ascend")` function that returns an inner `@T.prim_func`. Calling the outer function returns a `JITKernel`. The [shared driver](_mesh_example.py) reads the kernel's communication requirements before it creates the mesh.
 
 ```python
 from examples.ascend.distributed_v3.hybrid_gemm import check, hybrid_gemm
@@ -94,7 +95,11 @@ finally:
     dist.finalize(ctx=ctx)
 ```
 
-With caching enabled, `@tilelang.jit` and `tilelang.compile` can reuse the same unbound `JITKernel` within a process. A new process sharing `TILELANG_CACHE_DIR` still lowers the kernel to recover its communication plan. On an AIBIN cache hit it skips Bisheng compilation and linking. Each launch uses the communication resources supplied by the caller.
+For AIV kernels, use the usual Ascend execution backends. The default is `tvm_ffi`. To select Cython, set `execution_backend="cython"` on the decorator or run the example with `TILELANG_EXECUTION_BACKEND=cython`. The same choice is available on `tilelang.compile`. Existing callers can replace `execution_backend="distributed"` with either backend or omit it.
+
+Keep `mesh=` and the communication operations in the DSL. Pass arguments in declaration order and supply `ctx` at launch. A `JITKernel` from either the lazy decorator or `tilelang.compile()` supports both `kernel(*args, ctx=ctx)` and `dist.launch(kernel, *args, ctx=ctx)`. Both submit asynchronously and return a work handle for `dist.wait(work)`. The runtime validates the windows and provides a rank-local record to the generated host function. The record is private to the runtime.
+
+Each backend caches its executable and static communication requirements together. A cache hit in another process restores both without lowering the kernel again. Group handles, window addresses, queues and streams come from the current context. MC2 keeps its own framework launch contract and caches the device binary.
 
 To inspect the `PrimFunc` without compiling a device image, call `hybrid_gemm.get_tir()`.
 
@@ -183,14 +188,14 @@ import tilelang
 from tilelang.ascend import distributed as dist
 from examples.ascend.distributed_v3 import mc2_collectives as mc2
 
-@tilelang.jit(target="ascend", execution_backend="distributed", pass_configs={"tl.ascend.mc2_engine": "ccu"})
+@tilelang.jit(target="ascend", pass_configs={"tl.ascend.mc2_engine": "ccu"})
 def all_reduce():
     return mc2.all_reduce
 
 kernel = all_reduce()
 ctx = dist.init(mc2=dist.Mc2Config(engine="ccu", group=group))
 try:
-    dist.wait(dist.launch(kernel, x, y, ctx=ctx))
+    dist.wait(kernel(x, y, ctx=ctx))
 finally:
     dist.finalize(ctx=ctx)
 ```

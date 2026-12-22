@@ -21,8 +21,8 @@ def gather(Z: T.Tensor((4,), "float32"), A: T.Tensor((8,), "float32")):
 
 
 @without_kernel_cache()
-def compile_gather():
-    return tilelang.compile(gather, target="ascend", execution_backend="distributed", pass_configs={"tl.ascend.mc2_engine": "ccu"})
+def compile_gather(backend="tvm_ffi"):
+    return tilelang.compile(gather, target="ascend", execution_backend=backend, pass_configs={"tl.ascend.mc2_engine": "ccu"})
 
 
 def tensor(size, ptr):
@@ -36,7 +36,8 @@ def tensor(size, ptr):
     )
 
 
-def test_mc2_borrowed_group(monkeypatch):
+@pytest.mark.parametrize("backend", ["tvm_ffi", "cython"])
+def test_mc2_borrowed_group(monkeypatch, backend):
     group = Mock()
     group.size.return_value, group.rank.return_value = 2, 1
     session = group.bind_tilelang_mc2.return_value
@@ -45,25 +46,28 @@ def test_mc2_borrowed_group(monkeypatch):
     ctx = dist.init(mc2=dist.Mc2Config(engine="ccu", group=group))
     x, y = tensor(4, 1024), tensor(8, 2048)
     try:
-        kernel = compile_gather()
+        kernel = compile_gather(backend)
+        host_source = kernel.get_host_source()
+        assert host_source == str(kernel.artifact.host_mod)
+        assert "tl_dist_record" in host_source
         group.bind_tilelang_mc2.assert_called_once_with(engine="ccu")
         session.validate.assert_not_called()
         with pytest.raises(ValueError, match="disjoint"):
-            dist.launch(kernel, x, tensor(8, 1024), ctx=ctx)
-        work = dist.launch(kernel, x, y, ctx=ctx)
+            kernel(x, tensor(8, 1024), ctx=ctx)
+        work = kernel(x, y, ctx=ctx)
         session.validate.assert_called_once_with(kernel.artifact.communication)
         session.launch.assert_called_once_with(kernel.artifact.communication, b"binary", (y, x), sequence=0)
         dist.wait(work)
         dist.wait(work)
         session.launch.return_value.wait.assert_called_once()
-        dist.launch(kernel, x, y, ctx=ctx)
+        kernel(x, y, ctx=ctx)
     finally:
         dist.finalize(ctx=ctx)
     assert session.launch.return_value.wait.call_count == 2
     session.close.assert_called_once()
     group.destroy.assert_not_called()
     with pytest.raises(RuntimeError, match="closed"):
-        dist.launch(kernel, x, y, ctx=ctx)
+        kernel(x, y, ctx=ctx)
 
 
 def test_mc2_rebind(monkeypatch):
@@ -81,8 +85,8 @@ def test_mc2_rebind(monkeypatch):
     for _ in range(2):
         ctx = init()
         try:
-            for _ in range(2):
-                dist.wait(dist.launch(kernel, x, y, ctx=ctx))
+            dist.wait(kernel(x, y, ctx=ctx))
+            dist.wait(dist.launch(kernel, x, y, ctx=ctx))
             ctx.session.validate.assert_called_once_with(kernel.artifact.communication)
             ctx.session.launch.assert_called_with(kernel.artifact.communication, b"binary", (y, x), sequence=1)
         finally:
@@ -93,7 +97,7 @@ def test_mc2_rebind(monkeypatch):
         ctx = init(**ctx_args)
         try:
             with pytest.raises(ValueError, match=error):
-                dist.launch(kernel, x, y, ctx=ctx)
+                kernel(x, y, ctx=ctx)
             ctx.session.launch.assert_not_called()
         finally:
             dist.finalize(ctx=ctx)

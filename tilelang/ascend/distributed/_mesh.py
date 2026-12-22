@@ -26,7 +26,6 @@ from ._aiv_runtime import (
     _check_lanes,
     _ctp_bytes,
     _geometry,
-    _submit_rank,
     _validate_channels,
     _write_ctp,
     _write_rank_record,
@@ -101,8 +100,7 @@ class MeshContext:
         self._resources = set()
         self._arena = {}
         self._allocations = []
-        self._kernels = {}
-        self._loaded = []
+        self._kernels = set()
         self._streams, self._comms = [], []
         self._initialized = self._closed = self._poisoned = False
         self._work = None
@@ -260,22 +258,6 @@ class MeshContext:
             dst, src, kind = (dev, cpu, _HOST_TO_DEVICE) if to_device else (cpu, dev, _DEVICE_TO_HOST)
             self._n.copy(dst, buf.nbytes, src, buf.nbytes, kind)
 
-    def _prepare(self, kernel):
-        if kernel in self._kernels:
-            return self._kernels[kernel]
-        handles = []
-        blob = C.create_string_buffer(kernel._binary)
-        for dev in self.devices:
-            self._n.device(dev)
-            bin_handle, fn = _P(), _P()
-            self._n.load(blob, len(kernel._binary), None, C.byref(bin_handle))
-            # Keep partial loads visible to finalize if function lookup fails.
-            self._loaded.append((dev, bin_handle.value))
-            self._n.function(bin_handle, kernel.symbol.encode(), C.byref(fn))
-            handles.append(fn.value)
-        self._kernels[kernel] = tuple(handles)
-        return self._kernels[kernel]
-
     def _launch(self, kernel, args):
         with self._lock:
             self._require(idle=True)
@@ -310,7 +292,7 @@ class MeshContext:
                 raise ValueError("Signal epochs must be nonzero. Use signal=False for ordinary control values")
             work = MeshWork(self)
             try:
-                fns = self._prepare(kernel)
+                self._kernels.add(kernel)
                 for rank, (dev, _) in enumerate(self._streams):
                     self._n.device(dev)
                     regions = []
@@ -324,8 +306,9 @@ class MeshContext:
                 self._work = work
                 for rank, (dev, stream) in enumerate(self._streams):
                     self._n.device(dev)
-                    pointers = tuple(b._pointers[rank] for b in order)
-                    _submit_rank(self._n, fns[rank], kernel.blocks, stream, pointers, self._records[rank])
+                    # Host codegen permutes DSL arguments to device order.
+                    pointers = tuple(b._pointers[rank] for b in args)
+                    kernel.invoke(dev, stream, pointers, self._records[rank])
             except Exception as exc:
                 self._poisoned = True
                 work._error = exc
@@ -395,7 +378,6 @@ class MeshContext:
                 self._work._done = True
                 self._work = None
             for bucket, release in (
-                (self._loaded, self._n.unload),
                 (self._allocations, self._n.free),
                 (self._streams, self._n.destroy_stream),
                 (self._comms, self._n.comm_destroy),

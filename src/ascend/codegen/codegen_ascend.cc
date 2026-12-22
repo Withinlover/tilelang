@@ -619,10 +619,12 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   int vector_count = 2;
   bool incompatible_distributed = false;
   const bool is_aiv_comm = f->HasNonzeroAttr("tl.distributed.v3");
+  const auto world = f->GetAttr<Integer>("tl.distributed.world_size");
+  const int64_t world_size = world ? world.value()->value : 0;
   bool single_aiv_regions = true;
   // Each UB_MEM pull uses the issuing AIV's own UB. CommRW needs a single
   // owner per queue.
-  bool independent_mesh_pulls = is_aiv_comm && distributed_mesh_world_ != 0;
+  bool independent_mesh_pulls = is_aiv_comm && world_size != 0;
   tirx::PostOrderVisit(f->body, [&](const ffi::ObjectRef &n) {
     if (const auto *alloc = n.as<AllocBufferNode>()) {
       auto scope = GetPtrStorageScope(alloc->buffer->data);
@@ -752,8 +754,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
 
   if (has_distributed_) {
     const auto mc2 = f->GetAttr<ffi::String>("tl.distributed.mc2");
-    ICHECK(distributed_mesh_world_ >= 2)
-        << "Distributed mesh kernels require execution_backend=\"distributed\"";
+    ICHECK_GE(world_size, 2) << "Missing distributed mesh size";
     ICHECK(is_aiv_comm != static_cast<bool>(mc2)) << "Expected one mesh communication backend";
     ICHECK(!mc2 || kernel_mode_ == AscendKernelMode::kVector)
         << "MC2 requires one AIV";
@@ -765,7 +766,10 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
         << "Distributed communication requires a vector kernel or "
            "T.MixedKernel(..., sids=1) with T.Vector(1). "
            "Only independent V3 mesh pulls support two active AIVs";
-    ICHECK_LE(f->params.size(), 16) << "Exceeded Distributed mesh launch table capacity";
+    ICHECK(!f->params.empty() && f->params.back().dtype() == DataType::Int(64))
+        << "Missing distributed launch record";
+    ICHECK_LE(f->params.size() - 1, 16)
+        << "Exceeded Distributed mesh launch table capacity";
     auto grid = f->GetAttr<ffi::Map<ffi::String, PrimExpr>>("thread_extent");
     if (is_aiv_comm) {
       ICHECK(grid && grid.value().count("blockIdx.x"))
@@ -780,14 +784,21 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     }
     name_supply_->ReserveName("tl_dist_launch");
     name_supply_->ReserveName("tl_dist_context");
-    for (size_t i = 0; i < f->params.size(); ++i)
+    for (size_t i = 0; i + 1 < f->params.size(); ++i)
       distributed_param_index_[f->params[i].get()] = i;
     if (mc2) {
       ICHECK(mc2.value() == "aicpu_ts" || mc2.value() == "ccu");
       if (mc2.value() == "ccu")
         preamble_stream_ << "#define TL_MC2_CCU 1\n";
-      preamble_stream_ << "#include <tl_templates/ascend/distributed_mc2.h>\n";
+      preamble_stream_
+          << "#define TL_MC2_WORLD " << world_size << "\n#define TL_MC2_TASKS "
+          << f->GetAttr<Integer>("tl.distributed.tasks").value()->value
+          << "\n#include <tl_templates/ascend/distributed_mc2.h>\n";
     } else {
+      if (auto lanes = f->GetAttr<Integer>("tl.distributed.ctp_lanes")) {
+        preamble_stream_ << "#define TL_V3_COMM_RW 1\n#define TL_V3_CTP_LANES "
+                         << lanes.value()->value << "\n";
+      }
       preamble_stream_ << "#include <tl_templates/ascend/distributed_v3.h>\n";
     }
   }
@@ -839,17 +850,15 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     }
     stream << ' ' << vid;
   }
-  if (has_distributed_) {
-    if (!f->params.empty())
-      stream << ", ";
-    stream << "__gm__ const tl::dist_v3::Launch *tl_dist_launch";
-  }
   stream << ") {\n";
   this->PreFunctionBody(f);
   if (has_distributed_) {
+    stream << "  auto tl_dist_launch = reinterpret_cast<__gm__ const "
+              "tl::dist_v3::Launch *>("
+           << GetVarID(f->params.back().get()) << ");\n";
     stream << "  tl::dist_v3::Context tl_dist_context(tl_dist_launch";
     if (is_aiv_comm)
-      stream << ", " << distributed_mesh_world_;
+      stream << ", " << world_size;
     stream << ");\n";
   }
   int func_scope = this->BeginScope();
@@ -1871,9 +1880,10 @@ void CodeGenTileLangAscend::EmitGemmL1_(const CallNode *op) {
   const std::string dtype = GetStringImmArg(op, 9, kIntrinsic, "dtype");
 
   std::ostringstream function_name;
-  function_name << "ascend_gemm_l1<" << m << ", " << k << ", " << n << ", "
-                << tile_k_sub << ", " << (transpose_b ? "true" : "false")
-                << ", " << dtype << ">";
+  function_name << (has_distributed_ ? "tl::dist_v3::GemmConservative<"
+                                     : "ascend_gemm_l1<")
+                << m << ", " << k << ", " << n << ", " << tile_k_sub << ", "
+                << (transpose_b ? "true" : "false") << ", " << dtype << ">";
   EmitCApiCall_(function_name.str(), {{op->args[0]},
                                       {op->args[1]},
                                       {op->args[2]},

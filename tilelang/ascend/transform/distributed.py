@@ -84,3 +84,31 @@ def has_distributed_calls(func):
 
     tirx.stmt_functor.pre_order_visit(func.body, visit)
     return found
+
+
+def add_launch_record(mod):
+    """Expose the rank-local GM record to both host wrappers before ABI lowering.
+
+    The runtime has checked all static buffers and supplies their device
+    addresses. Keep the user's parameter order on the host and let the split
+    call carry the permutation to device order.
+    """
+    devices = {gv for gv, func in mod.functions.items() if isinstance(func, tirx.PrimFunc) and has_distributed_calls(func)}
+    for gv, func in list(mod.functions.items()):
+        if not isinstance(func, tirx.PrimFunc):
+            continue
+        record = tirx.Var("tl_dist_record", "int64")
+        if gv in devices:
+            mod.update_func(gv, tirx.PrimFunc([*func.params, record], func.body, func.ret_type, func.buffer_map, func.attrs, func.span))
+        elif preserves_order(func):
+
+            def append_record(call, record=record):
+                if isinstance(call.op, ir.GlobalVar) and call.op in devices:
+                    return tirx.Call(call.dtype, call.op, [*call.args, record], call.annotations, span=call.span)
+
+            body = tirx.stmt_functor.ir_transform(func.body, None, append_record, ["tirx.Call"])
+            if any(p not in func.buffer_map for p in func.params):
+                raise ValueError("Distributed kernels require static buffer parameters")
+            pointers = [func.buffer_map[p].data for p in func.params]
+            mod.update_func(gv, tirx.PrimFunc([*pointers, record], body, func.ret_type, {}, func.attrs, func.span))
+    return mod

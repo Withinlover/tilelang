@@ -10,6 +10,7 @@ from threading import RLock
 
 from tilelang.jit.kernel import JITKernel
 
+from ._kernel import AivCommKernel, Mc2Kernel
 from ._mc2 import Mc2Config, Mc2Context, Mc2Work
 from ._mesh import (
     InitConfig,
@@ -157,27 +158,17 @@ def alloc_local(shape, dtype, *, mesh):
 
 
 def launch(kernel, *args, ctx=None, stream=None, mesh=None):
-    """Submit an AIV communication or MC2 kernel with this launch's communication resources."""
+    """Submit a compiled distributed kernel asynchronously and return its work handle.
+
+    Pass buffers in DSL declaration order. This is equivalent to calling
+    kernel(*args, ctx=ctx, stream=stream, mesh=mesh) directly.
+    """
     if isinstance(kernel, JITKernel):
-        if kernel.execution_backend != "distributed":
+        if getattr(kernel.artifact, "communication", None) is None:
             raise TypeError("dist.launch requires a distributed JIT kernel")
-        kernel = kernel.adapter.kernel
-    if ctx is not None and mesh is not None:
-        raise TypeError("Specify ctx or mesh, not both")
-    if isinstance(ctx, RankContext):
-        return ctx.launch(kernel, args, stream)
-    if isinstance(ctx, Mc2Context):
-        if stream is not None:
-            raise ValueError("The framework MC2 session owns the stream")
-        with _lock:
-            return ctx.launch(kernel, args)
-    if isinstance(ctx, MeshContext):
-        mesh, ctx = ctx, None
-    if mesh is not None:
-        if stream is not None:
-            raise ValueError("The mesh backend uses owned streams")
-        return mesh._launch(kernel, args)
-    raise ValueError("Provide a bound rank, standalone mesh or MC2 context")
+    elif not isinstance(kernel, (AivCommKernel, Mc2Kernel)):
+        raise TypeError("Expected an AIV communication or MC2 kernel")
+    return kernel(*args, ctx=ctx, stream=stream, mesh=mesh)
 
 
 class _Host:

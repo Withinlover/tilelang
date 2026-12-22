@@ -95,8 +95,6 @@ class RankContext:
         self._lock = RLock()
         self._closed = self._failed = False
         self._windows = {}
-        self._functions = {}
-        self._loaded = []
         self._records = {}
         self._pending = {}  # stream handle -> ordered outstanding work
         self._ctp_pending = 0
@@ -207,10 +205,9 @@ class RankContext:
                 raise ValueError("Overlapping kernel arguments or signal cache lines")
             spans.append((ptr, ptr + span))
             bindings[name] = ptr, nbytes, window
-        pointers, regions = [], []
+        regions = []
         for i, name in enumerate(kernel.device_params):
             ptr, nbytes, window = bindings[name]
-            pointers.append(ptr)
             if i not in kernel.window_params:
                 continue
             if ctp and (window is None or not self._in_arena(ptr, nbytes)):
@@ -225,16 +222,10 @@ class RankContext:
                 # CTP uses its own base table plus the local view offset.
                 peers = window._peers or self._bases
             regions.append((i, ptr, nbytes, peers, signal))
-        return pointers, tuple(regions)
+        return tuple(ptr for ptr, _, _ in bindings.values()), tuple(regions)
 
     def _prepare(self, kernel, regions):
         n = self._n
-        if kernel not in self._functions:
-            binary, fn = aiv_runtime._P(), aiv_runtime._P()
-            n.load(C.create_string_buffer(kernel._binary), len(kernel._binary), None, C.byref(binary))
-            self._loaded.append(binary.value)
-            n.function(binary, kernel.symbol.encode(), C.byref(fn))
-            self._functions[kernel] = fn.value
         # Records are immutable while kernels can read them, including on other streams.
         key = kernel, regions
         if key not in self._records:
@@ -250,7 +241,7 @@ class RankContext:
                 n.free(ptr.value)
                 raise
             self._records[key] = ptr.value
-        return self._functions[kernel], self._records[key]
+        return self._records[key]
 
     def _complete(self, work, *, poll=False):
         if work._done:
@@ -309,7 +300,7 @@ class RankContext:
             ctp = "ub_ctp" in kernel.protocols
             if ctp and self._ctp_pending and self._ctp_stream != handle:
                 raise RuntimeError("Wait before sharing a CommRW queue across streams")
-            fn, record = self._prepare(kernel, regions)
+            record = self._prepare(kernel, regions)
             event = aiv_runtime._P()
             self._n.event(C.byref(event))
             work = RankWork(self, handle, event.value, record, (args, stream), ctp)
@@ -318,7 +309,7 @@ class RankContext:
                 self._ctp_stream = handle
                 self._ctp_pending += 1
             try:
-                aiv_runtime._submit_rank(self._n, fn, kernel.blocks, handle, pointers, record)
+                kernel.invoke(self.device, handle, pointers, record)
                 self._n.record_event(work._event, handle)
                 work._recorded = True
             except Exception:
@@ -356,10 +347,6 @@ class RankContext:
                 key = next(iter(self._records))
                 self._n.free(self._records[key])
                 del self._records[key]
-            while self._loaded:
-                self._n.unload(self._loaded[-1])
-                self._loaded.pop()
-            self._functions.clear()
             self._windows.clear()
             self.group = self._commrw = self._current_stream = None
             self._closed = True
