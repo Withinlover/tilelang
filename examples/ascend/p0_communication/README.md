@@ -281,52 +281,8 @@ deps="$PWD/build/mc2-all-gather/py$(python -S -c 'import sys; print("%d%d" % sys
 export PYTHONPATH="$PWD:$deps:${PYTHONPATH:-}:$(python -S -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0 TVM_FFI_DISABLE_TORCH_C_DLPACK=1
 python -S -m pytest -q testing/ascend/target/test_{distributed_mc2,mc2_all_gather}.py
-testfile=testing/ascend/target/test_mc2_all_gather.py
-python -S "$testfile" 3 "$out/3"
-
-hccl=()
-if [[ -e "$sdk/lib64/libhccl.so" ]]; then hccl=(-lhccl); fi
-g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -D_GLIBCXX_USE_CXX11_ABI=0 \
-  -Isrc -isystem "$sdk/include" -isystem "$sdk/include/hccl" -isystem "$sdk/include/hcomm" \
-  -isystem "$sdk/pkg_inc" -isystem "$sdk/pkg_inc/runtime" -isystem "$sdk/asc" \
-  -isystem "$sdk/asc/include" \
-  -isystem "$sdk/asc/include/adv_api" testing/ascend/target/mc2_all_gather_runner.cpp \
-  -L"$sdk/lib64" -Wl,--no-as-needed -lascendcl -lruntime -lmc2_client "${hccl[@]}" -lhcomm \
-  -ltiling_api -lplatform -lc_sec -lunified_dlog -lregister -o "$out/runner"
-
-export HCCL_NPU_SOCKET_PORT_RANGE=auto HCCL_HOST_SOCKET_PORT_RANGE=auto
-devices=(0 1 2)
-timeout -k 5s 145s "$out/runner" "$out/3/mc2_all_gather_kernel.aibin" "${devices[@]}"
-for mode in split repeat deferred dynamic; do
-  python -S "$testfile" 3 "$out/3" "--$mode"
-  args=()
-  if [[ "$mode" == split || "$mode" == dynamic ]]; then args=("--$mode"); fi
-  timeout -k 5s 145s "$out/runner" "${args[@]}" "$out/3/$mode.aibin" "${devices[@]}"
-done
 ```
 
-Regenerate for the actual number of ranks. The default and repeat cases read
-the gathered data in the kernel. The deferred case fills the input between
-preparation and commit. Split sends 128 + 128 + 44 elements per rank.
-Dynamic uses three ranks with two rounds of 150 elements each. Both check
-the data and the 20 untouched elements in each 320-element slot.
-
-### Compare against direct Ascend C
-
-```bash
-MC2_COUNTS="256 16384 262144 1048576" MC2_WARMUP=20 MC2_ITERATIONS=200 \
-  bash testing/ascend/target/benchmark_mc2_all_gather.sh 1 2 3
-```
-
-The script builds the runner and two kernels with identical flags, using
-the [asc-comm sample](https://gitcode.com/cann/asc-comm/blob/e0cab39e06c71bdf5b9edd2e159399bb466535a4/examples/cc/aicpu_ts_builtin/01_allgather/README.md)
-as the direct Ascend C reference. Choose 2–8 ranks and 1–16,777,216 FP32
-elements per rank. Keep `sample.txt` with the binaries in
-`${MC2_BENCH_OUT:-build/mc2-all-gather/benchmark}/<ranks>-<elements>/`.
-Use `--sample` with either binary for a single correctness check.
-
-Only compare runs marked `verified=PASS` in `benchmark.log`. The runner
-alternates kernel order, verifies every output, and reports the slowest rank
-in each pair. Events on the AIV stream include waiting and finalization.
-Compilation, server launch, host copies and verification are outside the
-timed interval. Positive P50 delta means higher TileLang latency.
+The AllGather tests cover DSL-to-TIR protocol checks, `.asc` export and
+`.aibin` compilation for the default backend. They do not require real
+multi-rank execution.
