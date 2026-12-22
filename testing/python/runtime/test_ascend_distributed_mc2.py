@@ -85,8 +85,8 @@ def test_mc2_rebind(monkeypatch):
     for _ in range(2):
         ctx = init()
         try:
-            dist.wait(kernel(x, y, ctx=ctx))
-            dist.wait(dist.launch(kernel, x, y, ctx=ctx))
+            for _ in range(2):
+                dist.wait(kernel(x, y, ctx=ctx))
             ctx.session.validate.assert_called_once_with(kernel.artifact.communication)
             ctx.session.launch.assert_called_with(kernel.artifact.communication, b"binary", (y, x), sequence=1)
         finally:

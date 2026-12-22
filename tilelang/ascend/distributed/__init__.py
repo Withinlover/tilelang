@@ -2,15 +2,13 @@
 
 Use bind for a framework-owned rank and init_mesh for a standalone
 multi-device process. Both run the same kernels with explicit AIV communication.
+Submit with work = kernel(*args, ctx=ctx) and wait for completion with dist.wait(work).
 """
 
 from __future__ import annotations
 
 from threading import RLock
 
-from tilelang.jit.kernel import JITKernel
-
-from ._kernel import AivCommKernel, Mc2Kernel
 from ._mc2 import Mc2Config, Mc2Context, Mc2Work
 from ._mesh import (
     InitConfig,
@@ -37,7 +35,6 @@ __all__ = [
     "wait",
     "init_mesh",
     "alloc_local",
-    "launch",
 ]
 
 _lock = RLock()
@@ -157,20 +154,6 @@ def alloc_local(shape, dtype, *, mesh):
     return mesh._buffer(shape, dtype, shared=False)
 
 
-def launch(kernel, *args, ctx=None, stream=None, mesh=None):
-    """Submit a compiled distributed kernel asynchronously and return its work handle.
-
-    Pass buffers in DSL declaration order. This is equivalent to calling
-    kernel(*args, ctx=ctx, stream=stream, mesh=mesh) directly.
-    """
-    if isinstance(kernel, JITKernel):
-        if getattr(kernel.artifact, "communication", None) is None:
-            raise TypeError("dist.launch requires a distributed JIT kernel")
-    elif not isinstance(kernel, (AivCommKernel, Mc2Kernel)):
-        raise TypeError("Expected an AIV communication or MC2 kernel")
-    return kernel(*args, ctx=ctx, stream=stream, mesh=mesh)
-
-
 class _Host:
     @staticmethod
     def barrier(*, mesh):
@@ -199,7 +182,7 @@ def wait(work):
             return work.wait()
     if isinstance(work, MeshWork):
         return work._mesh._wait(work)
-    raise TypeError("Expected a work token from dist.host.barrier or dist.launch")
+    raise TypeError("Expected a work handle from a distributed kernel or dist.host.barrier")
 
 
 def close(resource):

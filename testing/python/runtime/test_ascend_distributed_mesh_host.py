@@ -148,8 +148,8 @@ def test_jit_checks_mesh_at_launch(live, monkeypatch):
         too_many_blocks(src, dst, ctx=mesh)
     assert not any(c[0] == "submit" for c in fake.calls)
     k = make(mesh.shape, 1)
-    dist.wait(k(src, dst, ctx=mesh))
-    dist.wait(dist.launch(k, src, dst, ctx=mesh))
+    for _ in range(2):
+        dist.wait(k(src, dst, ctx=mesh))
     assert [c for c in fake.calls if c[0] == "submit"] == [("submit", 2), ("submit", 0)] * 2
 
 
@@ -161,7 +161,7 @@ def test_window_address_and_real_device_parameter_order(live):
     for rank in range(2):
         data.copy_from(rank, np.zeros(8, np.int32))
     k = kernel(fake)
-    request = k(data, out, mesh=mesh)
+    request = k(data, out, ctx=mesh)
     records = [c for c in fake.calls if isinstance(c, tuple) and c[0] == "record"]
     assert records == [
         ("record", 0, (out._pointers[0], 1056), (32, 32), (0, 0, 0, 2080)),
@@ -191,20 +191,20 @@ def test_preflight_refusals(live):
     local = dist.alloc_local((8,), "int32", mesh=mesh)
     k = kernel(fake)
     with pytest.raises(ValueError, match="remote input"):
-        k(local, a, mesh=mesh)
+        k(local, a, ctx=mesh)
     with pytest.raises(ValueError, match="Aliased"):
-        k(a, a, mesh=mesh)
+        k(a, a, ctx=mesh)
     too_many_blocks = replace(k, blocks=32)
     with pytest.raises(ValueError, match="capacity"):
-        too_many_blocks(a, local, mesh=mesh)
+        too_many_blocks(a, local, ctx=mesh)
     wrong_mesh = replace(k, mesh_shape=(1, 2))
     with pytest.raises(ValueError, match="shape"):
-        wrong_mesh(a, local, mesh=mesh)
+        wrong_mesh(a, local, ctx=mesh)
     with pytest.raises(MemoryError):
         dist.alloc_window((128,), "int32", mesh=mesh)
     dist.close(a)
     with pytest.raises(ValueError, match="live allocation"):
-        k(a, local, mesh=mesh)
+        k(a, local, ctx=mesh)
     assert not any(isinstance(c, tuple) and c[0] == "submit" for c in fake.calls)
 
 
@@ -218,12 +218,12 @@ def test_timeout_does_not_release_live_windows(live, partial_launch):
     if partial_launch:
         fake.fail_device = mesh.devices[1]
         with pytest.raises(RuntimeError, match="device launch failed"):
-            k(a, out, mesh=mesh)
+            k(a, out, ctx=mesh)
         assert [c[1] for c in fake.calls if c[0] == "submit"] == [mesh.devices[0]]
         with pytest.raises(RuntimeError, match="only finalize"):
-            k(a, out, mesh=mesh)
+            k(a, out, ctx=mesh)
     else:
-        work = k(a, out, mesh=mesh)
+        work = k(a, out, ctx=mesh)
         with pytest.raises(RuntimeError, match="stream timeout"):
             dist.wait(work)
     with pytest.raises(RuntimeError, match="stream timeout"):

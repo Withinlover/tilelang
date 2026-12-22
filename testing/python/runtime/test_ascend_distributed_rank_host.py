@@ -280,8 +280,8 @@ def test_framework_example_compiles_for_rank(native, compiler):
     assert dist_source.protocols == ("ub_mem",) and dist_source.blocks == 4
     x = dist.bind_window(ctx, Tensor(4096, shape=(4, 64)), peer_ptrs=(4096, 8192))
     y = Tensor(16384, shape=(4, 64))
-    dist.wait(dist.launch(k, x, y, ctx=ctx, stream=9))
-    dist.wait(k(x, y, ctx=ctx, stream=9))
+    for _ in range(2):
+        dist.wait(k(x, y, ctx=ctx, stream=9))
     assert native.records[0][:2] == (0, 2)
     assert [(stream, args[:2]) for stream, args in native.submits] == [(9, (4096, 16384))] * 2
 

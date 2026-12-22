@@ -28,14 +28,10 @@ class AivCommKernel:
     _zeros: tuple = ()
     lanes: int = 1
 
-    def __call__(self, *args, ctx=None, stream=None, mesh=None):
+    def __call__(self, *args, ctx=None, stream=None):
         from ._mesh import MeshContext
         from ._rank import RankContext
 
-        if ctx is not None and mesh is not None:
-            raise TypeError("Specify ctx or mesh, not both")
-        if mesh is not None:
-            ctx = mesh
         if isinstance(ctx, RankContext):
             return ctx.launch(self, args, stream)
         if isinstance(ctx, MeshContext):
@@ -94,10 +90,10 @@ class Mc2Kernel:
     binary: bytes
     params: tuple
 
-    def __call__(self, *args, ctx=None, stream=None, mesh=None):
+    def __call__(self, *args, ctx=None, stream=None):
         from . import Mc2Context, _lock
 
-        if not isinstance(ctx, Mc2Context) or mesh is not None:
+        if not isinstance(ctx, Mc2Context):
             raise ValueError("Provide an MC2 context")
         if stream is not None:
             raise ValueError("The framework MC2 session owns the stream")

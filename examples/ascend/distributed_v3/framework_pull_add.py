@@ -26,9 +26,9 @@ def run(group, symm, kernel):
         torch.npu.current_stream().synchronize()
         distributed.barrier(group=group)
 
-        dist.launch(kernel, window, y, ctx=ctx)
+        kernel(window, y, ctx=ctx)
         result = y + 1  # Local consumer on the same stream. No host wait needed.
-        dist.launch(kernel, window, y, ctx=ctx)
+        kernel(window, y, ctx=ctx)
         torch.npu.current_stream().synchronize()
         distributed.barrier(group=group)  # Both readers have finished with symm.x.
         torch.testing.assert_close(result, torch.full_like(y, 4))
