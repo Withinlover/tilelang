@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="918" viewBox="0 0 1200 918" role="img" aria-labelledby="title1 desc1" style="max-width:100%;height:auto" font-family="'Segoe UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif">
+  <title id="title1">从算子定义到双卡执行</title>
+  <desc id="desc1">编译器从同一个 PrimFunc 生成设备代码和静态通信计划。Host 结合通信组资源为每个 rank 创建启动记录，发射设备程序。两张卡交换数据与通知。</desc>
+  <defs>
+    <marker id="end1006E70" markerWidth="11" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse" viewBox="0 0 11 10"><path d="M0 0 L10 5 L0 10 Z" fill="#006E70"/></marker>
+    <marker id="end131658B" markerWidth="11" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse" viewBox="0 0 11 10"><path d="M0 0 L10 5 L0 10 Z" fill="#31658B"/></marker>
+  </defs>
+  <rect x="1" y="1" width="1198" height="916" rx="18" fill="#FFFFFF" stroke="#D8E5ED" stroke-width="2"/>
+  <text x="42" y="60" font-size="29" fill="#006E70" font-weight="700" text-anchor="start">01</text>
+  <path d="M101 33 L101 65" stroke="#93BCBF" fill="none" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="128" y="61" font-size="32" fill="#0B253D" font-weight="700" text-anchor="start">从算子定义到双卡执行</text>
+  <text x="43" y="150" font-size="24" fill="#0B253D" font-weight="700" text-anchor="start">算子定义</text>
+  <text x="44" y="182" font-size="20" fill="#4C687D" font-weight="400" text-anchor="start">TileLang DSL</text>
+  <text x="43" y="283" font-size="24" fill="#0B253D" font-weight="700" text-anchor="start">编译分析</text>
+  <text x="44" y="315" font-size="20" fill="#4C687D" font-weight="400" text-anchor="start">Ascend JIT</text>
+  <text x="43" y="412" font-size="24" fill="#0B253D" font-weight="700" text-anchor="start">编译产物</text>
+  <text x="44" y="444" font-size="20" fill="#4C687D" font-weight="400" text-anchor="start">静态信息</text>
+  <text x="43" y="555" font-size="24" fill="#0B253D" font-weight="700" text-anchor="start">资源绑定</text>
+  <text x="44" y="587" font-size="20" fill="#4C687D" font-weight="400" text-anchor="start">运行时</text>
+  <text x="43" y="693" font-size="24" fill="#0B253D" font-weight="700" text-anchor="start">内核发射</text>
+  <text x="44" y="725" font-size="20" fill="#4C687D" font-weight="400" text-anchor="start">Host</text>
+  <text x="43" y="820" font-size="24" fill="#0B253D" font-weight="700" text-anchor="start">设备执行</text>
+  <text x="44" y="852" font-size="20" fill="#4C687D" font-weight="400" text-anchor="start">NPU</text>
+  <path d="M202 107 L202 869" stroke="#D8E5ED" fill="none" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <rect x="246" y="103" width="910" height="95" rx="10" fill="#0B253D" stroke="none" stroke-width="1.5"/>
+  <path transform="translate(282 129)" d="M13 4 L0 20 L13 36 M43 4 L56 20 L43 36 M34 0 L22 40" fill="none" stroke="#C4F7EB" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="366" y="160" font-size="30" fill="#FFFFFF" font-weight="700" text-anchor="start">PrimFunc</text>
+  <path d="M554 126 L554 175" stroke="#3C556C" fill="none" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="591" y="160" font-size="26" fill="#FFFFFF" font-weight="500" text-anchor="start">声明逻辑网格、数据分片和跨卡依赖</text>
+  <path d="M701 199 V234" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end1006E70)"/>
+  <rect x="246" y="237" width="910" height="93" rx="10" fill="#006E70" stroke="none" stroke-width="1.5"/>
+  <path transform="translate(285 264)" d="M0 10 L25 0 L50 10 L25 20 Z M0 20 L25 30 L50 20 M0 30 L25 40 L50 30" fill="none" stroke="#C4F7EB" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="366" y="294" font-size="27" fill="#FFFFFF" font-weight="700" text-anchor="start">Ascend 编译器</text>
+  <path d="M590 260 L590 306" stroke="#58ABA7" fill="none" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="623" y="293" font-size="25" fill="#FFFFFF" font-weight="400" text-anchor="start">保留通信顺序，检查队列和集合任务</text>
+  <path d="M701 330 V350 M460 350 H942" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M460 350 V369" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end1006E70)"/>
+  <path d="M942 350 V369" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end1006E70)"/>
+  <rect x="246" y="372" width="428" height="100" rx="10" fill="#EAF2F8" stroke="none" stroke-width="1.5"/>
+  <text x="460" y="414" font-size="28" fill="#31658B" font-weight="700" text-anchor="middle">设备代码</text>
+  <text x="460" y="450" font-size="22" fill="#0B253D" font-weight="400" text-anchor="middle">计算、搬运和同步指令</text>
+  <rect x="728" y="372" width="428" height="100" rx="10" fill="#DDF5F0" stroke="none" stroke-width="1.5"/>
+  <text x="942" y="414" font-size="28" fill="#006E70" font-weight="700" text-anchor="middle">静态通信计划</text>
+  <text x="942" y="450" font-size="22" fill="#0B253D" font-weight="400" text-anchor="middle">窗口、通道数和集合任务</text>
+  <path d="M942 473 V506" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end1006E70)"/>
+  <rect x="728" y="509" width="428" height="103" rx="10" fill="#F3FAF9" stroke="#9CCFC8" stroke-width="1.5"/>
+  <text x="942" y="551" font-size="25" fill="#006E70" font-weight="700" text-anchor="middle">Host 生成各卡启动记录</text>
+  <text x="942" y="586" font-size="22" fill="#0B253D" font-weight="400" text-anchor="middle">绑定设备、流、地址与队列</text>
+  <path d="M460 472 V533" stroke="#31658B" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="460" y="568" font-size="22" fill="#31658B" font-weight="600" text-anchor="middle">各卡复用同一份设备程序</text>
+  <path d="M460 585 V650" stroke="#31658B" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end131658B)"/>
+  <path d="M942 613 V650" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end1006E70)"/>
+  <rect x="246" y="653" width="910" height="76" rx="10" fill="#0B253D" stroke="none" stroke-width="1.5"/>
+  <text x="701" y="701" font-size="28" fill="#FFFFFF" font-weight="700" text-anchor="middle">按 rank 发射设备程序</text>
+  <path d="M397 730 V771" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end1006E70)"/>
+  <path d="M1005 730 V771" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end1006E70)"/>
+  <rect x="246" y="774" width="302" height="104" rx="10" fill="#EAF2F8" stroke="none" stroke-width="1.5"/>
+  <text x="397" y="816" font-size="29" fill="#0B253D" font-weight="700" text-anchor="middle">rank 0</text>
+  <text x="397" y="853" font-size="22" fill="#4C687D" font-weight="400" text-anchor="middle">本卡计算与通信</text>
+  <rect x="854" y="774" width="302" height="104" rx="10" fill="#EAF2F8" stroke="none" stroke-width="1.5"/>
+  <text x="1005" y="816" font-size="29" fill="#0B253D" font-weight="700" text-anchor="middle">rank 1</text>
+  <text x="1005" y="853" font-size="22" fill="#4C687D" font-weight="400" text-anchor="middle">本卡计算与通信</text>
+  <text x="701" y="813" font-size="23" fill="#006E70" font-weight="700" text-anchor="middle">跨卡数据与通知</text>
+  <path d="M570 836 H832" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end1006E70)" marker-start="url(#end1006E70)"/>
+</svg>

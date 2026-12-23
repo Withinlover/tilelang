@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="706" viewBox="0 0 1200 706" role="img" aria-labelledby="title3 desc3" style="max-width:100%;height:auto" font-family="'Segoe UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif">
+  <title id="title3">AllGather 与矩阵乘的执行时序</title>
+  <desc id="desc3">AIV 提交 AllGather，Cube 可同时加载权重。AIV 等集合完成后发出标志 2，Cube 收到标志后读取 Gathered 并执行 GEMM。图中横向距离不表示耗时。</desc>
+  <defs>
+    <marker id="end3006E70" markerWidth="11" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse" viewBox="0 0 11 10"><path d="M0 0 L10 5 L0 10 Z" fill="#006E70"/></marker>
+    <marker id="end331658B" markerWidth="11" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse" viewBox="0 0 11 10"><path d="M0 0 L10 5 L0 10 Z" fill="#31658B"/></marker>
+    <marker id="end34C687D" markerWidth="11" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse" viewBox="0 0 11 10"><path d="M0 0 L10 5 L0 10 Z" fill="#4C687D"/></marker>
+    <marker id="end3A84C15" markerWidth="11" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse" viewBox="0 0 11 10"><path d="M0 0 L10 5 L0 10 Z" fill="#A84C15"/></marker>
+  </defs>
+  <rect x="1" y="1" width="1198" height="704" rx="18" fill="#FFFFFF" stroke="#D8E5ED" stroke-width="2"/>
+  <text x="42" y="60" font-size="29" fill="#006E70" font-weight="700" text-anchor="start">03</text>
+  <path d="M101 33 L101 65" stroke="#93BCBF" fill="none" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="128" y="61" font-size="32" fill="#0B253D" font-weight="700" text-anchor="start">AllGather 与矩阵乘的执行时序</text>
+  <text x="44" y="122" font-size="22" fill="#4C687D" font-weight="600" text-anchor="start">执行单元</text>
+  <path d="M244 113 H1154" stroke="#4C687D" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end34C687D)"/>
+  <rect x="613" y="90" width="148" height="42" rx="0" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+  <text x="687" y="121" font-size="22" fill="#4C687D" font-weight="600" text-anchor="middle">执行顺序</text>
+  <rect x="244" y="160" width="433" height="429" rx="10" fill="#F1FAF9" stroke="none" stroke-width="1.5"/>
+  <text x="460" y="197" font-size="23" fill="#006E70" font-weight="700" text-anchor="middle">通信与权重加载可并行</text>
+  <text x="44" y="254" font-size="29" fill="#0B253D" font-weight="700" text-anchor="start">HCCL</text>
+  <text x="45" y="285" font-size="21" fill="#4C687D" font-weight="400" text-anchor="start">集合服务</text>
+  <path d="M218 255 H1155" stroke="#BDCDD6" fill="none" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6 8"/>
+  <text x="44" y="389" font-size="29" fill="#0B253D" font-weight="700" text-anchor="start">AIV</text>
+  <text x="45" y="420" font-size="21" fill="#4C687D" font-weight="400" text-anchor="start">向量核</text>
+  <path d="M218 390 H1155" stroke="#BDCDD6" fill="none" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6 8"/>
+  <text x="44" y="534" font-size="29" fill="#0B253D" font-weight="700" text-anchor="start">Cube</text>
+  <text x="45" y="565" font-size="21" fill="#4C687D" font-weight="400" text-anchor="start">矩阵核</text>
+  <path d="M218 535 H1155" stroke="#BDCDD6" fill="none" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6 8"/>
+  <rect x="405" y="222" width="263" height="66" rx="8" fill="#006E70" stroke="none" stroke-width="1.5"/>
+  <text x="536.5" y="263" font-size="23" fill="#FFFFFF" font-weight="650" text-anchor="middle">执行 AllGather</text>
+  <rect x="244" y="357" width="153" height="66" rx="8" fill="#0B253D" stroke="none" stroke-width="1.5"/>
+  <text x="320.5" y="398" font-size="22" fill="#FFFFFF" font-weight="650" text-anchor="middle">准备并提交</text>
+  <rect x="406" y="357" width="262" height="66" rx="8" fill="#DDF5F0" stroke="none" stroke-width="1.5"/>
+  <text x="537" y="398" font-size="24" fill="#006E70" font-weight="650" text-anchor="middle">T.mc2_wait</text>
+  <path d="M345 356 V255 H402" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end3006E70)"/>
+  <path d="M637 289 V354" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end3006E70)"/>
+  <text x="655" y="330" font-size="21" fill="#006E70" font-weight="600" text-anchor="start">集合完成</text>
+  <path d="M669 390 H748" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end3006E70)"/>
+  <rect x="751" y="357" width="158" height="66" rx="8" fill="#006E70" stroke="none" stroke-width="1.5"/>
+  <text x="830" y="398" font-size="22" fill="#FFFFFF" font-weight="650" text-anchor="middle">发出标志 2</text>
+  <rect x="244" y="502" width="308" height="66" rx="8" fill="#31658B" stroke="none" stroke-width="1.5"/>
+  <text x="398" y="543" font-size="23" fill="#FFFFFF" font-weight="650" text-anchor="middle">加载本卡权重 W</text>
+  <rect x="563" y="502" width="267" height="66" rx="8" fill="#FFF1DF" stroke="#DC9B60" stroke-width="1.7" stroke-dasharray="6 5"/>
+  <text x="696" y="544" font-size="22" fill="#A84C15" font-weight="650" text-anchor="middle">等待跨核标志 2</text>
+  <path d="M830 424 V499" stroke="#A84C15" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end3A84C15)"/>
+  <text x="849" y="470" font-size="21" fill="#A84C15" font-weight="600" text-anchor="start">输入已就绪</text>
+  <rect x="841" y="502" width="183" height="66" rx="8" fill="#31658B" stroke="none" stroke-width="1.5"/>
+  <text x="932.5" y="543" font-size="22" fill="#FFFFFF" font-weight="650" text-anchor="middle">读 Gathered</text>
+  <path d="M1026 535 H1060" stroke="#31658B" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end331658B)"/>
+  <rect x="1063" y="502" width="93" height="66" rx="8" fill="#0B253D" stroke="none" stroke-width="1.5"/>
+  <text x="1109.5" y="543" font-size="21" fill="#FFFFFF" font-weight="650" text-anchor="middle">GEMM</text>
+  <path d="M42 618 L1158 618" stroke="#D8E5ED" fill="none" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="55" cy="660" r="6" fill="#006E70"/>
+  <text x="75" y="668" font-size="22" fill="#0B253D" font-weight="500" text-anchor="start">AIV 等待集合服务写完 Gathered。</text>
+  <circle cx="608" cy="660" r="6" fill="#A84C15"/>
+  <text x="628" y="668" font-size="22" fill="#0B253D" font-weight="500" text-anchor="start">Cube 收到跨核标志后才读取 Gathered。</text>
+</svg>

@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="736" viewBox="0 0 1200 736" role="img" aria-labelledby="title2 desc2" style="max-width:100%;height:auto" font-family="'Segoe UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif">
+  <title id="title2">AIV 发起的三条通信路径</title>
+  <desc id="desc2">点对点操作分别走 UB Memory 映射访存和 URMA 异步请求。当前 URMA 路径使用 CTP。MC2 经 HCCL 设备接口选择 AI CPU 或 CCU 集合服务。</desc>
+  <defs>
+    <marker id="end2006E70" markerWidth="11" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse" viewBox="0 0 11 10"><path d="M0 0 L10 5 L0 10 Z" fill="#006E70"/></marker>
+    <marker id="end24C687D" markerWidth="11" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse" viewBox="0 0 11 10"><path d="M0 0 L10 5 L0 10 Z" fill="#4C687D"/></marker>
+  </defs>
+  <rect x="1" y="1" width="1198" height="734" rx="18" fill="#FFFFFF" stroke="#D8E5ED" stroke-width="2"/>
+  <text x="42" y="60" font-size="29" fill="#006E70" font-weight="700" text-anchor="start">02</text>
+  <path d="M101 33 L101 65" stroke="#93BCBF" fill="none" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="128" y="61" font-size="32" fill="#0B253D" font-weight="700" text-anchor="start">AIV 发起的三条通信路径</text>
+  <text x="198" y="127" font-size="23" fill="#4C687D" font-weight="600" text-anchor="middle">算子语句</text>
+  <text x="545" y="127" font-size="23" fill="#4C687D" font-weight="600" text-anchor="middle">发起方式</text>
+  <text x="949" y="127" font-size="23" fill="#4C687D" font-weight="600" text-anchor="middle">数据访问与任务执行</text>
+  <path d="M42 148 L1158 148" stroke="#D8E5ED" fill="none" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <rect x="42" y="178" width="312" height="137" rx="10" fill="#0B253D" stroke="none" stroke-width="1.5"/>
+  <path transform="translate(66 224)" d="M0 22 H37 M26 11 L37 22 L26 33 M0 5 V39 H11 M43 5 H49 V39 H43" fill="none" stroke="#C4F7EB" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="134" y="236" font-size="28" fill="#FFFFFF" font-weight="700" text-anchor="start">远端拉取</text>
+  <text x="135" y="277" font-size="22" fill="#C4F7EB" font-weight="500" text-anchor="start">T.copy</text>
+  <path d="M356 247 H409" stroke="#4C687D" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end24C687D)"/>
+  <rect x="412" y="178" width="266" height="137" rx="10" fill="#EAF2F8" stroke="none" stroke-width="1.5"/>
+  <text x="545" y="237" font-size="28" fill="#0B253D" font-weight="700" text-anchor="middle">MTE2</text>
+  <text x="545" y="276" font-size="22" fill="#4C687D" font-weight="400" text-anchor="middle">本核搬运流水</text>
+  <path d="M680 247 H735" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end2006E70)"/>
+  <rect x="738" y="178" width="420" height="137" rx="10" fill="#DDF5F0" stroke="none" stroke-width="1.5"/>
+  <text x="948" y="226" font-size="27" fill="#006E70" font-weight="700" text-anchor="middle">UB Memory 映射访存</text>
+  <text x="834" y="278" font-size="23" fill="#0B253D" font-weight="600" text-anchor="middle">对端 GM</text>
+  <path d="M900 270 H993" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end2006E70)"/>
+  <text x="1062" y="278" font-size="23" fill="#0B253D" font-weight="600" text-anchor="middle">本核 UB</text>
+  <rect x="42" y="353" width="312" height="137" rx="10" fill="#0B253D" stroke="none" stroke-width="1.5"/>
+  <path transform="translate(66 399)" d="M0 4 H12 V16 H0 Z M18 4 H30 V16 H18 Z M36 4 H48 V16 H36 Z M0 33 H46 M36 24 L46 33 L36 42" fill="none" stroke="#C4F7EB" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="134" y="411" font-size="28" fill="#FFFFFF" font-weight="700" text-anchor="start">异步读写</text>
+  <text x="135" y="452" font-size="22" fill="#C4F7EB" font-weight="500" text-anchor="start">T.read / T.write</text>
+  <path d="M356 422 H409" stroke="#4C687D" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end24C687D)"/>
+  <rect x="412" y="353" width="266" height="137" rx="10" fill="#EAF2F8" stroke="none" stroke-width="1.5"/>
+  <text x="545" y="412" font-size="28" fill="#0B253D" font-weight="700" text-anchor="middle">CommRW</text>
+  <text x="545" y="451" font-size="22" fill="#4C687D" font-weight="400" text-anchor="middle">Hcomm 请求队列</text>
+  <path d="M680 422 H735" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end2006E70)"/>
+  <rect x="738" y="353" width="420" height="137" rx="10" fill="#DDF5F0" stroke="none" stroke-width="1.5"/>
+  <text x="948" y="401" font-size="27" fill="#006E70" font-weight="700" text-anchor="middle">URMA 异步请求</text>
+  <text x="948" y="452" font-size="22" fill="#0B253D" font-weight="400" text-anchor="middle">经 CTP 在注册的 GM 区域间读写</text>
+  <rect x="42" y="555" width="312" height="137" rx="10" fill="#0B253D" stroke="none" stroke-width="1.5"/>
+  <path transform="translate(66 601)" d="M5 6 H17 V18 H5 Z M31 6 H43 V18 H31 Z M18 33 H30 V45 H18 Z M11 18 V25 H37 V18 M24 25 V33" fill="none" stroke="#C4F7EB" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="134" y="613" font-size="28" fill="#FFFFFF" font-weight="700" text-anchor="start">集合运算</text>
+  <text x="135" y="654" font-size="22" fill="#C4F7EB" font-weight="500" text-anchor="start">T.mc2_*</text>
+  <path d="M356 624 H409" stroke="#4C687D" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end24C687D)"/>
+  <rect x="412" y="555" width="266" height="137" rx="10" fill="#EAF2F8" stroke="none" stroke-width="1.5"/>
+  <text x="545" y="614" font-size="28" fill="#0B253D" font-weight="700" text-anchor="middle">MC2</text>
+  <text x="545" y="653" font-size="22" fill="#4C687D" font-weight="400" text-anchor="middle">HCCL 设备接口</text>
+  <path d="M42 523 H1158" stroke="#AFC5D3" fill="none" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="7 9"/>
+  <path d="M680 624 H713 M713 585 V662" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M713 585 H752" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end2006E70)"/>
+  <path d="M713 662 H752" stroke="#006E70" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#end2006E70)"/>
+  <rect x="755" y="555" width="403" height="60" rx="10" fill="#DDF5F0" stroke="none" stroke-width="1.5"/>
+  <text x="789" y="595" font-size="26" fill="#006E70" font-weight="700" text-anchor="start">AI CPU</text>
+  <path d="M942 568 L942 602" stroke="#9ECFC8" fill="none" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="976" y="594" font-size="23" fill="#0B253D" font-weight="400" text-anchor="start">aicpu_ts</text>
+  <rect x="755" y="632" width="403" height="60" rx="10" fill="#DDF5F0" stroke="none" stroke-width="1.5"/>
+  <text x="789" y="672" font-size="26" fill="#006E70" font-weight="700" text-anchor="start">CCU</text>
+  <path d="M942 645 L942 679" stroke="#9ECFC8" fill="none" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="976" y="671" font-size="23" fill="#0B253D" font-weight="400" text-anchor="start">ccu</text>
+</svg>
