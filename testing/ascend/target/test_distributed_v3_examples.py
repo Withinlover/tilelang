@@ -3,7 +3,8 @@
 import pytest
 
 from examples.ascend.distributed_v3 import hybrid_gemm, mc2_collectives, ub_ctp_reduce_scatter, ub_mem_add
-from tilelang.ascend.distributed.codegen import export_source
+from tilelang import tvm
+from tilelang.ascend.distributed.codegen import QueueBudget, export_source
 
 
 def test_pull_add():
@@ -33,6 +34,32 @@ def test_sharded_linear():
     assert a.source.index(".WriteNotify(") < a.source.index(".Drain(") < a.source.index("tl_commrw::wait_flag(")
     assert tuple(a.device_params[i] for i in a.signal_params) == ("Ready",)
     assert {a.device_params[i] for i in a.window_params} == {"X", "Send", "Y", "Ready"}
+    graph = a.verify_communication()
+    nodes = graph["nodes"]
+    assert sum(n["kind"] == "gemm" and n["core"] == "cube" for n in nodes) == 4
+    cross = [(nodes[e["source"]], nodes[e["target"]]) for e in graph["edges"] if e["kind"] == "cross_core"]
+    assert {(src["flag"], src["core"], dst["core"]) for src, dst in cross} == {(2, "vector", "cube"), (3, "cube", "vector")}
+    assert sum(e["kind"] == "local_data" for e in graph["edges"]) == 2
+    assert sum(e["kind"] == "handoff" for e in graph["edges"]) == 4
+    assert a.resource_facts["ub"]["allocated_bytes"] == 8704
+    assert sum(e["kind"] == "publish" for e in graph["edges"]) == 2
+
+
+@pytest.mark.parametrize("flag,buffer", [(2, "PeerX"), (3, "Send")])
+def test_missing_cross_core_handoff(flag, buffer):
+    def remove_pair(stmt):
+        op = stmt.value
+        if (
+            isinstance(op, tvm.tirx.Call)
+            and op.op.name in ("tl.ascend_cross_core_set_flag", "tl.ascend_cross_core_wait_flag")
+            and int(op.args[2]) == flag
+        ):
+            return tvm.tirx.Evaluate(0)
+
+    func = hybrid_gemm.sharded_linear
+    body = tvm.tirx.stmt_functor.ir_transform(func.body, None, remove_pair, ["tirx.Evaluate"])
+    with pytest.raises(ValueError, match=f"cross-core handoff for {buffer}"):
+        export_source(func.with_body(body)).verify_communication()
 
 
 @pytest.mark.parametrize("engine", ["ccu", "aicpu_ts"])
@@ -59,6 +86,10 @@ def test_independent_commrw_lanes():
     assert "#define TL_V3_CTP_LANES 32" in a.source
     assert a.plan == ("write", "drain", "wait_until")
     assert tuple(a.device_params[i] for i in a.signal_params) == ("Ready",)
+    assert sum(e["kind"] == "publish" for e in a.verify_communication()["edges"]) == 64
+    budget = QueueBudget(sq_depth=2, cq_depth=1, costs={"write_notify": (2, 1)})
+    queues = a.verify_resources(queue_budget=budget)["queues"]
+    assert {(q["rank"], q["lane"], q["peer"]) for q in queues} == {(r, lane, 1 - r) for r in range(2) for lane in range(32)}
 
 
 @pytest.mark.parametrize("broadcast", [True, False])
@@ -72,3 +103,10 @@ def test_ep8_deepep_exchange(broadcast):
     assert a.protocols == ("ub_ctp",)
     assert a.plan == ("atomic_load", "write", "drain", "wait_until")
     assert {a.device_params[i] for i in a.signal_params} == {"Step", "Done"}
+    # Dynamic epoch, static queues. Each rank handles its four local stripes without CommRW.
+    budget = QueueBudget(sq_depth=2, cq_depth=1, costs={"write_notify": (2, 1)})
+    queues = a.verify_resources(queue_budget=budget)["queues"]
+    assert len(queues) == 8 * 7 * 4
+    assert all(q["peak_signaled"] == 1 for q in queues)
+    with pytest.raises(ValueError, match="Dynamic expression"):
+        a.verify_communication()

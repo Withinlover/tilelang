@@ -280,7 +280,7 @@ def test_jit_checks_mesh_at_launch(live, monkeypatch):
         def copy(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
             with T.Kernel(blocks, mesh=shape) as (rank, bx):
                 tile = T.alloc_shared((8,), "int32")
-                T.copy(T.remote(A[:], peer=1 - rank), tile)
+                T.copy(T.remote(A[:], peer=(rank + 1) % shape[0]), tile)
                 T.ascend_set_flag("MTE2_MTE3", 0)
                 T.ascend_wait_flag("MTE2_MTE3", 0)
                 T.copy(tile, B[:])

@@ -62,7 +62,14 @@ def test_real_mesh_jit(backend, monkeypatch, tmp_path):
     cache._memory_cache.clear()
     monkeypatch.setattr(JITKernel, "_compile_artifact", lambda *_: pytest.fail("unexpected recompile"))
     restored = tilelang.compile(pull, target="ascend", execution_backend=backend)
-    assert restored.artifact.communication == dist_source
+    cached = restored.artifact.communication
+    assert cached == dist_source
+    assert cached.dump_plan() == dist_source.dump_plan()
+    assert cached.aiv_sites[0]["remote"]["buffer"] == "A"
+    assert cached.verify_communication() == dist_source.verify_communication()
+    resources = cached.verify_resources()
+    assert resources == dist_source.verify_resources()
+    assert resources["ub"]["allocated_bytes"] == 32
     assert type(restored.adapter) is type(kernel.adapter)
     assert len(restored.params) == 2
 
@@ -164,6 +171,7 @@ def test_mixed_mesh_prefixes_both_coordinates_and_preserves_default_sid():
     output = export_source(paired, backend=BACKEND)
     assert output.mesh_shape == (2, 2) and output.blocks == 2 and output.mixed
     assert output.plan == ("pull",)
+    assert output.dependencies["unverified"]
     assert "asc_get_sub_block_id()" in output.source
     assert "if (asc_get_sub_block_id() == 0)" not in output.source
 

@@ -133,6 +133,91 @@ To inspect the `PrimFunc` without compiling a device image, call `hybrid_gemm.ge
 
 The order of `devices` determines rank order. The kernel's `mesh=` determines the logical coordinates. Four ordered devices can run kernels compiled with `mesh=(4,)` and `mesh=(2, 2)` on the same context. The latter maps ranks to coordinates in row-major order. Both use the full group for collectives. Each kernel must match the rank count and have the required protocols, lanes and engine. Pass buffers from the current context in DSL order, including outputs.
 
+### Inspect the AIV communication plan
+
+Use `kernel.artifact.communication.dump_plan()` for a summary of static AIV operations, including those in a kernel with MC2 tasks. To inspect the same summary without compiling a device image or initializing a group, export the source directly.
+
+```python
+from examples.ascend.distributed_v3.hybrid_gemm import sharded_linear
+from tilelang.ascend.distributed.codegen import export_source
+
+source = export_source(sharded_linear)
+print(source.dump_plan())
+```
+
+Ordered functions bypass automatic scheduling. The compiler checks operation order, operands and control flow across each protected pass. An explicit loop unroll between passes can legitimately change the number of sites. Export also checks the batch tail and read handoff on each drain.
+
+### Check dependencies across ranks
+
+Use `verify_communication()` to check the exported kernel and inspect its cross-rank dependencies. It raises `ValueError` if the analysis is unavailable or incomplete.
+
+```python
+graph = source.verify_communication()
+for edge in graph["edges"]:
+    if edge["kind"] == "publish":
+        send = graph["nodes"][edge["source"]]
+        wait = graph["nodes"][edge["target"]]
+        print(send["rank"], "->", wait["rank"], wait["signal"], wait["epoch"])
+```
+
+Each node represents one operation after specializing ranks, blocks, guards and serial loop iterations. Edge endpoints index `nodes`. A node's `site` is the zero-based index of the static AIV communication operation in device IR order. It is null for local instructions. In this example, flag 2 hands the fetched tile from Vector to Cube and flag 3 hands the result back to Vector.
+
+| Edge | Meaning |
+| --- | --- |
+| `order` | Issue order within one rank, block and core. Asynchronous work can still be in flight. |
+| `submit`, `local_completion` | A request reaches its explicit commit or local drain. |
+| `local_data`, `pipe`, `cross_core` | Matching local transfer regions, pipe events and mode-4 Cube/Vector flags. |
+| `handoff` | A matching cross-core flag brackets a GM producer and consumer at the same starting address. |
+| `publish` | A notification or value write satisfies an equality wait on the destination rank, signal buffer, byte offset and epoch. |
+| `consume` | A matched wait precedes a covered payload read from the corresponding notified write. |
+| `reuse` | The previous reader finishes before the next write to the same region. A sender-side drain alone cannot establish this. |
+
+The analysis covers one launch with fresh signal slots. It assumes that a signal buffer published inside the kernel has all its publishers there. Export rejects invalid peers, contradictory slots or epochs on such buffers, and cycles in the resolved graph. A wait on an externally supplied signal remains exportable. The verifier reports incomplete analysis for such waits, ambiguous publishers, missing handoffs or insufficient evidence for visibility or reuse. A relaxed atomic load never establishes an acquire.
+
+The verifier tracks direct UB_MEM pulls, single-burst UB/GM transfers, scalar bypass loads and CommRW source reads. Cube operations provide issue order and explicit flag dependencies. General aliasing, arbitrary compute, MC2 tasks, mapped peer copies and earlier launches are outside this analysis. Dynamic expressions, multiple AIV issuers per block or exceeding the 4096-step expansion budget can leave the graph empty with a diagnostic. Use device tests to check runtime behavior.
+
+### Scalar GM reads and DCache bypass
+
+The Ascend compiler selects scalar cache accesses by backing buffer. For example, after the following read and drain, `Y[1]` uses a bypass load while an independent read-only `Weight[0]` can use DCache.
+
+```python
+T.read(ch, T.remote(X[:], peer=p), Y[:])
+T.drain(ch)
+Out[0] = Y[1] + Weight[0]
+```
+
+The compiler collects write destinations across the entire mesh kernel. These include CommRW read destinations, remote write targets, signal slots and buffers written by local scalar stores or DMA. All views of the same storage share the decision, including scalar loads before a transfer. A write to one slice protects every scalar read of that buffer.
+
+For window waits, the compiler checks that each destination rank, signal buffer, byte offset and epoch has a unique publisher in this launch. External waits, ambiguous or dynamic publication, unresolved aliases, device-local waits and MC2 waits retain conservative bypass. This uses the same single-launch assumptions as the dependency checks above. Cache selection never replaces a required drain, wait or pipeline handoff.
+
+### Inspect UB and CommRW queue demand
+
+`ub` reports the 32-byte aligned size of the merged UB allocation per AIV and the bytes left in the dav-3510 pool. This includes placement gaps and any CommRW workspace. Adding 512 bytes per channel would double-count storage. The `sharded_linear` example uses 8,704 bytes. The L1 and L0C buffers belong to separate pools.
+
+Each active `(rank, lane, peer)` selects a queue through the lane-major handle table. Two workspaces targeting the same entry share the budget. `requests` counts issues across the launch. `peak_requests` counts the largest number outstanding before their matching drains, including staged requests. `peak_site` indexes the first site reaching this peak. `peak_signaled` counts the peak outstanding requests that ask for a completion entry. Only the tail of an explicit batch asks for one. Two batches of eight submitted before either drain can have 16 outstanding requests and two signaled tails.
+
+The following **synthetic** limits illustrate how to check the `sharded_linear` export. Supply calibrated upper bounds for the selected SDK and the smallest usable queue depths across the group. The calculation assumes idle queues on entry and distinct physical queues for different table entries. The runtime checks queue identities when the SDK exposes them.
+
+```python
+from tilelang.ascend.distributed.codegen import QueueBudget
+
+budget = QueueBudget(
+    sq_depth=16,
+    cq_depth=8,
+    sq_reserved=4,
+    cq_reserved=2,
+    costs={"write_notify": (2, 1)},
+)
+resources = source.verify_resources(queue_budget=budget)
+print(resources["ub"])
+for q in resources["queues"]:
+    print(q["rank"], q["lane"], q["peer"], q["peak_requests"], q["peak_signaled"])
+```
+
+For each used kind (`read`, `write`, `write_notify`, `write_value`), provide a pair of SQ units per request and CQ units per signaled request. Use the same units for depths and reservations. By default the budget accumulates charges over the whole launch. Set `drain_reclaims=True` only when the SDK guarantees reclamation. This credits just the requests covered by each matching drain.
+
+`verify_resources()` raises on unknown demand, missing queue costs or insufficient capacity. UB_MEM pulls and window waits alone need no queue budget. A dynamic epoch can leave queue demand known even when `verify_communication()` cannot prove the protocol. A dynamic peer can prevent queue assignment. These checks cover AIV operations only and preserve all explicit commits and drains.
+
 ### Choose the number of UB_CTP lanes
 
 In [the row exchange](ub_ctp_lanes.py), `peer` selects a destination and `lane=bx` selects the issuing block's queue. Each of the 32 blocks writes one row and signals its own 64-byte slot. A drain covers only that block's lane to the selected peer. Protect the entire destination until all readers have finished.
@@ -459,6 +544,7 @@ HCCL_BUFFSIZE=32 python testing/ascend/target/test_distributed_v3.py peers 2 3 5
 * Use `T.copy(T.remote(src, peer=p), ub)` for UB_MEM. It issues a direct MTE2 load. Use a compact, nonempty region with 32-byte aligned length and offsets. Insert the pipeline dependency before consuming or overwriting the UB tile. Multiple blocks can own disjoint tiles.
 * Use `ch = T.channel(p, protocol="ub_ctp")` for CommRW. An optional `workspace` supplies an exclusive 512-byte uint8 UB buffer. The default allocates one. Each communicating AIV owns its lane to each peer. No raw queue manipulation is required.
 * `T.read` and `T.write` submit immediately by default. Use `commit=False` on up to eight contiguous ordinary operations, then `T.commit(ch)`. Only the last staged operation requests a CQE. Call `T.drain(ch)` to wait for published work. Keep each submission and drain in the same straight-line block. Check the generated plan with `kernel.artifact.communication.plan`. It lists static sites before loop expansion.
+* Until the matching `T.drain(ch)`, leave the local destination of a `T.read` untouched and keep the local source of a region `T.write` unchanged. This includes writes with `notify`. Readers can share a source, and independent work can use disjoint slices. The compiler checks local scalar accesses, GM–UB copies and other CommRW transfers across channels in the same straight-line block. It rejects proven conflicts and warns when it cannot resolve an overlap. Check dynamic offsets yourself.
 * Use `T.write(ch, value, T.remote(Control[i], peer=p))` for a scalar and `T.write(ch, X[:], T.remote(Y[:], peer=p), notify=(T.remote(Ready[i], peer=p), epoch))` for a region with a same-peer notification. Both submit immediately. The notification orders only that region. To cover several writes, drain them first, write the epoch separately and drain again.
 * For standalone runs, use `dist.alloc_window(shape, "uint64", ctx=ctx)` for ordinary control values and `dist.alloc_window(shape, ctx=ctx, signal=True)` for zero-initialized uint64 signal slots. Publish only nonzero epochs. Sample an epoch with `T.atomic_load(Ready[i], "relaxed", scope="window")`. Use `T.wait_until(Ready[i], epoch, cond="eq", scope="window")` before consuming the associated payload. A reader of `T.read` results needs only `T.drain(ch)`. Protect the remote slot until the receiver has finished using it.
 * For standalone runs, read `source = kernel.artifact.communication` and use `source.protocols` and `source.lanes` for [context setup](#compile-once-with-the-lazy-jit). Specify [MC2 resources](#check-and-benchmark-the-six-operations) at initialization. Signal windows require UB_CTP. Wait for each launch before the next one. Always finalize the context.

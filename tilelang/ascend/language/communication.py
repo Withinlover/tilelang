@@ -41,12 +41,16 @@ def commit(ch):
 
 
 def read(ch, remote_src, dst, *, commit=None):
-    """Read into local GM. Drain the channel before consuming dst."""
+    """Read into local GM. Drain the channel before reading or overwriting dst."""
     _rw.transfer("read", ch, remote_src, dst, commit)
 
 
 def write(ch, src, remote_dst, *, commit=None, notify=None):
-    """Write a region, a uint64 value, or a region with a same-peer notification."""
+    """Write a region, a uint64 value, or a region with a same-peer notification.
+
+    Keep a source region unchanged until T.drain(ch), including writes with
+    notify. Other readers may share the region. Scalar values are sampled at issue.
+    """
     handle = _impl._unwrap(ch)
     if not isinstance(handle, _rw.Channel):
         raise TypeError("Expected a CommRW channel")
