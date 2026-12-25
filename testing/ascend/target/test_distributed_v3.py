@@ -4,7 +4,7 @@ import pytest
 
 import tilelang
 from tilelang.ascend import language as T
-from tilelang.ascend.distributed.codegen import export_source
+from tilelang.ascend.distributed.codegen import QueueBudget, export_source
 
 
 @T.prim_func
@@ -137,6 +137,8 @@ def test_hybrid():
     assert write["epoch"] == wait["epoch"] == 7
     graph = dist_source.verify_communication()
     assert sum(e["kind"] == "local_data" for e in graph["edges"]) == 4
+    # Workspace reuses the dead pull buffer in the merged UB allocation.
+    assert dist_source.dump_plan(detailed=True)["resources"]["ub"]["allocated_bytes"] == 1024
 
 
 def test_window_wait_only():
@@ -147,6 +149,7 @@ def test_window_wait_only():
 
     a = export_source(wait_only)
     assert a.plan == ("wait_until",)
+    assert a.verify_resources()["queues"] == []
     assert a.protocols == ("ub_ctp",)
     assert a.window_params == a.signal_params == (0,)
     assert a.dump_plan(detailed=True)["dependencies"]["unverified"]
@@ -170,6 +173,10 @@ def batch(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: T.T
 def test_mixed_commit():
     a = export_source(batch, backend="aiv_comm")
     assert a.plan == ("write", "read", "commit", "drain")
+    with pytest.raises(ValueError, match="Missing queue costs for read"):
+        a.verify_resources(queue_budget=QueueBudget(sq_depth=8, cq_depth=8, costs={"write": (2, 1)}))
+    limits = QueueBudget(sq_depth=5, cq_depth=1, costs={"write": (2, 1), "read": (3, 1)})
+    assert a.verify_resources(queue_budget=limits)["queues"][0]["sq_required"] == 5
     assert next(line for line in a.source.splitlines() if ".Read(" in line).endswith(", 2);")
     assert ", 1)" in next(line for line in a.source.splitlines() if ".Drain(" in line)
 
@@ -413,6 +420,10 @@ def test_multi_peer():
     assert sites[0]["loops"][0]["extent"] == 3
     graph = a.verify_communication()
     assert sum(e["kind"] == "publish" for e in graph["edges"]) == 12
+    budget = QueueBudget(sq_depth=8, cq_depth=3, costs={"write": (2, 1), "write_value": (3, 1)})
+    queues = a.verify_resources(queue_budget=budget)["queues"]
+    assert len(queues) == 12
+    assert all(q["requests"] == 3 and q["peak_requests"] == 1 and q["sq_required"] == 8 for q in queues)
 
 
 def test_default_workspace():

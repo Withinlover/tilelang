@@ -30,7 +30,7 @@ class _Unresolved(Exception):
     """A dynamic trace cannot support a closed-world conclusion."""
 
 
-def _instances(kernel, world, sites):
+def _instances(kernel, world, sites, *, queues_only=False):
     """Specialize original expressions by Var identity, in dynamic loop order."""
     events, axes = [], {}
     analyzer = arith.Analyzer()
@@ -50,6 +50,8 @@ def _instances(kernel, world, sites):
         elif isinstance(op, (tirx.For, tirx.While)):
             unsupported.append("Non-serial or data-dependent loop")
         elif isinstance(op, tirx.BufferLoad) or site is not None or _name(op) in _LOCAL:
+            if queues_only and (site is None or "workspace" not in sites[site]):
+                return
             events.append((op, site, tuple(guards), tuple(loops), core))
 
     _sites(kernel.body, observe=observe)

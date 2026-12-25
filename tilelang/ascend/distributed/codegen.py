@@ -11,6 +11,7 @@ from tvm import tirx
 from tilelang.ascend.backend import _compile_aibin_with_cache
 from tilelang.ascend.transform.communication_dependencies import analyze_dependencies
 from tilelang.ascend.transform.communication_plan import capture_stages
+from tilelang.ascend.transform.communication_resources import QueueBudget, resource_facts, resource_report
 from tilelang.ascend.transform.distributed_mc2 import Mc2Task, describe_mc2_tasks, prepare_mc2_owner, verify_mc2_protocol
 from tilelang.ascend.transform.distributed import _name, has_distributed_calls
 from tilelang.ascend.transform.distributed_v3 import prepare_aiv_comm
@@ -45,9 +46,12 @@ class DistributedSource:
     aiv_sites: tuple[dict, ...] = field(default=(), repr=False, hash=False)
     plan_stages: dict[str, list[str]] = field(default_factory=dict, repr=False, hash=False)
     dependencies: dict = field(default_factory=dict, repr=False, hash=False)
+    resource_facts: dict = field(default_factory=dict, repr=False, hash=False)
 
-    def dump_plan(self, *, detailed=False):
+    def dump_plan(self, *, detailed=False, queue_budget: QueueBudget | None = None):
         """Summarize static AIV sites. Include verified stages and per-site operands on request."""
+        if queue_budget is not None and not detailed:
+            raise ValueError("Queue budgets require detailed=True")
         operations = self.aiv_plan if self.mc2_tasks else self.plan
         plan = dict(
             protocols=self.protocols,
@@ -61,7 +65,17 @@ class DistributedSource:
         )
         if detailed:
             plan.update(sites=deepcopy(self.aiv_sites), stages=deepcopy(self.plan_stages), dependencies=deepcopy(self.dependencies))
+            plan["resources"] = resource_report(self.resource_facts, self.aiv_sites, queue_budget)
         return plan
+
+    def verify_resources(self, *, queue_budget: QueueBudget | None = None):
+        """Require a known UB footprint and sufficient calibrated capacity for every active queue."""
+        report = resource_report(self.resource_facts, self.aiv_sites, queue_budget)
+        if not report:
+            raise ValueError("No AIV resource analysis available")
+        if report["unverified"]:
+            raise ValueError("Unverified communication resources: " + "; ".join(report["unverified"]))
+        return report
 
     def verify_communication(self):
         """Require a self-contained static AIV protocol for this launch."""
@@ -186,6 +200,7 @@ def lower_distributed(
             if not aiv_plan:
                 raise ValueError("Expected an explicit AIV communication operation")
         dependencies = analyze_dependencies(kernel, world, sites)
+        resources = resource_facts(kernel, world, sites, dependencies)
         plan = aiv_plan
         if mc2:
             # Only collective tasks consume MC2 tiling records.
@@ -247,6 +262,7 @@ def lower_distributed(
         aiv_sites=tuple(sites),
         plan_stages=stages,
         dependencies=dependencies,
+        resource_facts=resources,
     )
     return DistributedArtifact(
         host, device, params, kernel_source, rt_mod=rt_mod, target=target, target_host=target_host, communication=source

@@ -183,6 +183,41 @@ The analysis covers one launch with fresh signal slots. It assumes that a signal
 
 The verifier tracks direct UB_MEM pulls, single-burst UB/GM transfers, scalar bypass loads and CommRW source reads. Cube operations provide issue order and explicit flag dependencies. General aliasing, arbitrary compute, MC2 tasks, mapped peer copies and earlier launches are outside this analysis. Dynamic expressions, multiple AIV issuers per block or exceeding the 4096-step expansion budget can leave the graph empty with a diagnostic. Use device tests to check runtime behavior.
 
+### Inspect UB and CommRW queue demand
+
+Use the same `sharded_linear` export to inspect resource usage before launching the kernel.
+
+```python
+resources = source.dump_plan(detailed=True)["resources"]
+print(resources["ub"])
+for q in resources["queues"]:
+    print(q["rank"], q["lane"], q["peer"], q["peak_requests"], q["peak_signaled"])
+print(resources["unverified"])
+```
+
+`ub` reports the 32-byte aligned size of the merged UB allocation per AIV and the bytes left in the dav-3510 pool. This includes placement gaps and any CommRW workspace. Adding 512 bytes per channel would double-count storage. The `sharded_linear` example uses 8,704 bytes. The L1 and L0C buffers belong to separate pools.
+
+Each active `(rank, lane, peer)` selects a queue through the lane-major handle table. Two workspaces targeting the same entry share the budget. `requests` counts issues across the launch. `peak_requests` counts the largest number outstanding before their matching drains, including staged requests. `peak_site` indexes the first site reaching this peak. `peak_signaled` counts the peak outstanding requests that ask for a completion entry. Only the tail of an explicit batch asks for one. Two batches of eight submitted before either drain can have 16 outstanding requests and two signaled tails.
+
+The following **synthetic** limits illustrate how to check the example. Supply calibrated upper bounds for the selected SDK and the smallest usable queue depths across the group. The calculation assumes idle queues on entry and distinct physical queues for different table entries. The runtime checks queue identities when the SDK exposes them.
+
+```python
+from tilelang.ascend.distributed.codegen import QueueBudget
+
+budget = QueueBudget(
+    sq_depth=16,
+    cq_depth=8,
+    sq_reserved=4,
+    cq_reserved=2,
+    costs={"write_notify": (2, 1)},
+)
+checked = source.verify_resources(queue_budget=budget)
+```
+
+For each used kind (`read`, `write`, `write_notify`, `write_value`), provide a pair of SQ units per request and CQ units per signaled request. Use the same units for depths and reservations. By default the budget accumulates charges over the whole launch. Set `drain_reclaims=True` only when the SDK guarantees reclamation. This credits just the requests covered by each matching drain.
+
+`verify_resources()` raises on unknown demand, missing queue costs or insufficient capacity. For diagnostics without raising, use `dump_plan(detailed=True, queue_budget=budget)`. UB_MEM pulls and window waits alone need no queue budget. A dynamic epoch can leave queue demand known even when `verify_communication()` cannot prove the protocol. A dynamic peer can prevent queue assignment. These checks cover AIV operations only and preserve all explicit commits and drains.
+
 ### Choose the number of UB_CTP lanes
 
 In [the row exchange](ub_ctp_lanes.py), `peer` selects a destination and `lane=bx` selects the issuing block's queue. Each of the 32 blocks writes one row and signals its own 64-byte slot. A drain covers only that block's lane to the selected peer. Protect the entire destination until all readers have finished.

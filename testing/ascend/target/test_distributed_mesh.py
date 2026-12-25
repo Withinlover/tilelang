@@ -67,6 +67,8 @@ def test_real_mesh_jit(backend, monkeypatch, tmp_path):
     assert details == dist_source.dump_plan(detailed=True)
     assert details["sites"][0]["remote"]["buffer"] == "A"
     assert details["dependencies"]["nodes"] == dist_source.verify_communication()["nodes"]
+    assert details["resources"] == dist_source.verify_resources()
+    assert details["resources"]["ub"]["allocated_bytes"] == 32
     assert type(restored.adapter) is type(kernel.adapter)
     assert len(restored.params) == 2
 

@@ -41,6 +41,7 @@ def test_sharded_linear():
     assert {(src["flag"], src["core"], dst["core"]) for src, dst in cross} == {(2, "vector", "cube"), (3, "cube", "vector")}
     assert sum(e["kind"] == "local_data" for e in graph["edges"]) == 2
     assert sum(e["kind"] == "handoff" for e in graph["edges"]) == 4
+    assert a.dump_plan(detailed=True)["resources"]["ub"]["allocated_bytes"] == 8704
     assert sum(e["kind"] == "publish" for e in graph["edges"]) == 2
 
 
@@ -86,6 +87,8 @@ def test_independent_commrw_lanes():
     assert a.plan == ("write", "drain", "wait_until")
     assert tuple(a.device_params[i] for i in a.signal_params) == ("Ready",)
     assert sum(e["kind"] == "publish" for e in a.verify_communication()["edges"]) == 64
+    queues = a.dump_plan(detailed=True)["resources"]["queues"]
+    assert {(q["rank"], q["lane"], q["peer"]) for q in queues} == {(r, lane, 1 - r) for r in range(2) for lane in range(32)}
 
 
 @pytest.mark.parametrize("broadcast", [True, False])
@@ -99,5 +102,9 @@ def test_ep8_deepep_exchange(broadcast):
     assert a.protocols == ("ub_ctp",)
     assert a.plan == ("atomic_load", "write", "drain", "wait_until")
     assert {a.device_params[i] for i in a.signal_params} == {"Step", "Done"}
+    # Dynamic epoch, static queues. Each rank handles its four local stripes without CommRW.
+    queues = a.dump_plan(detailed=True)["resources"]["queues"]
+    assert len(queues) == 8 * 7 * 4
+    assert all(q["peak_signaled"] == 1 for q in queues)
     with pytest.raises(ValueError, match="Dynamic expression"):
         a.verify_communication()

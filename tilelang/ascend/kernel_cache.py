@@ -17,8 +17,8 @@ class _AscendDistributedCacheMixin:
         if getattr(func, "attrs", None) and "tl.distributed.mesh_shape" in func.attrs:
             # Plain Ascend targets can inherit the actual arch from ASCEND_NPU_ARCH.
             arch = bisheng.get_target_npu_arch(kwargs["target"])
-            # Invalidate artifacts without rank-specialized communication dependencies.
-            kwargs["toolchain"] = {**(kwargs.get("toolchain") or {}), "npu_arch": arch, "aiv_plan_version": "2"}
+            # Invalidate artifacts without physical queue and UB resource metadata.
+            kwargs["toolchain"] = {**(kwargs.get("toolchain") or {}), "npu_arch": arch, "aiv_plan_version": "3"}
         return super()._generate_key(func, *args, **kwargs)
 
     def _save_kernel_source_code_to_disk(self, kernel, cache_path, verbose=False):
