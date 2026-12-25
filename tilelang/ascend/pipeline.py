@@ -16,6 +16,7 @@ from tilelang.backend.pass_pipeline.pipeline_utils import (
 
 from . import transform as ascend_transform
 from .target import target_is_pto
+from .transform import communication_plan
 from .transform.distributed import add_launch_record, has_distributed_calls, prepare_distributed, preserves_order
 
 _MERGE_UB_ALIGNMENT = 32
@@ -66,7 +67,9 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     if has_ordered and target_is_pto(target):
         raise ValueError("Ascend distributed kernels only support the AscendC pass pipeline")
     if has_ordered:
+        prepared = communication_plan.snapshot(mod)
         mod = ascend_transform.AscendExpandTeamOps()(mod)
+        communication_plan.check_stage(prepared, mod, "expanded")
     if should_enable_race_check(pass_ctx=pass_ctx):
         mod = tilelang.transform.VerifyParallelLoop()(mod)
     mod = tilelang.transform.InjectAssumes()(mod)
@@ -120,6 +123,8 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = ascend_transform.AscendInsertOOBPadding()(mod)
 
     if auto_schedule_enabled:
+        if has_ordered:
+            ordered = communication_plan.snapshot(mod)
         sched = tirx.transform.Filter(lambda f: not preserves_order(f))(mod) if has_ordered else mod
         sched = ascend_transform.NormalizeControlFlowForSchedule()(sched)
         sched = ascend_transform.NormalizeConflictHints()(sched)
@@ -137,6 +142,7 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
 
         if has_ordered:
             mod.update(sched)
+            communication_plan.check_stage(ordered, mod, "scheduled")
         else:
             mod = sched
 
@@ -155,7 +161,9 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
         mod = ascend_transform.AscendSimdVFLowerParallel()(mod)
     mod = ascend_transform.AscendLowerTileOp()(mod)
     if has_ordered:
+        primitives = communication_plan.snapshot(mod)
         mod = ascend_transform.AscendLowerComm()(mod)
+        communication_plan.check_stage(primitives, mod, "lowered")
     mod = ascend_transform.AscendLowerUBMem()(mod)
     mod = tilelang.transform.VerifyReducerConsumed()(mod)
 

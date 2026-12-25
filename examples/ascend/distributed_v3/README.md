@@ -129,6 +129,28 @@ To inspect the `PrimFunc` without compiling a device image, call `hybrid_gemm.ge
 
 The order of `devices` determines rank order. The kernel's `mesh=` determines the logical coordinates. Four ordered devices can run kernels compiled with `mesh=(4,)` and `mesh=(2, 2)` on the same context. The latter maps ranks to coordinates in row-major order. Both use the full group for collectives. Each kernel must match the rank count and have the required protocols, lanes and engine. Pass buffers from the current context in DSL order, including outputs.
 
+### Inspect the AIV communication plan
+
+Use `kernel.artifact.communication.dump_plan()` for a summary. To inspect individual sites without compiling a device image or initializing a group, export the source directly.
+
+```python
+import json
+from examples.ascend.distributed_v3.hybrid_gemm import sharded_linear
+from tilelang.ascend.distributed.codegen import export_source
+
+source = export_source(sharded_linear)
+plan = source.dump_plan(detailed=True)
+print(json.dumps(plan, indent=2))
+write = next(site for site in plan["sites"] if site["kind"] == "write_notify")
+print(write["local"], write["remote"], plan["sites"][write["drain_id"]])
+```
+
+`sites` lists static AIV operations in device IR order. IDs are zero-based within this list. For each CommRW transfer, `commit_id` points to its explicit commit or is null for immediate submission. `drain_id` identifies local completion on the matching channel. The outgoing notification and the incoming wait in this example belong to different ranks. The plan does not establish cross-rank visibility.
+
+Regions use byte offsets and sizes. Symbolic values retain their TIR expressions. Check `guards`, `loops` and any `unresolved_accesses` before interpreting a site as a runtime transfer. A workspace allocation ID is local to the plan. MC2 tasks remain in `source.mc2_tasks`. Borrowed `peer_offsets` copies use ordinary DMA and do not create AIV plan entries.
+
+`stages` lists the registered operations after region preparation, Team expansion, scheduling (when enabled), and Comm lowering. Ordered functions bypass automatic scheduling. The compiler checks operation order, operands and control flow across each protected pass. An explicit loop unroll between passes can legitimately change the number of sites. Export also checks the batch tail and read handoff on each drain.
+
 ### Choose the number of UB_CTP lanes
 
 In [the row exchange](ub_ctp_lanes.py), `peer` selects a destination and `lane=bx` selects the issuing block's queue. Each of the 32 blocks writes one row and signals its own 64-byte slot. A drain covers only that block's lane to the selected peer. Protect the entire destination until all readers have finished.

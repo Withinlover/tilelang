@@ -1,6 +1,7 @@
 """Ascend 950 JIT code generation for explicit AIV communication and MC2."""
 
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
 from math import prod
 from pathlib import Path
 
@@ -8,6 +9,7 @@ import tvm
 from tvm import tirx
 
 from tilelang.ascend.backend import _compile_aibin_with_cache
+from tilelang.ascend.transform.communication_plan import capture_stages
 from tilelang.ascend.transform.distributed_mc2 import Mc2Task, describe_mc2_tasks, prepare_mc2_owner, verify_mc2_protocol
 from tilelang.ascend.transform.distributed import _name, has_distributed_calls
 from tilelang.ascend.transform.distributed_v3 import prepare_aiv_comm
@@ -39,11 +41,13 @@ class DistributedSource:
     lanes: int = 1
     mc2_tasks: tuple[Mc2Task, ...] = ()
     aiv_plan: tuple[str, ...] = ()
+    aiv_sites: tuple[dict, ...] = field(default=(), repr=False, hash=False)
+    plan_stages: dict[str, list[str]] = field(default_factory=dict, repr=False, hash=False)
 
-    def dump_plan(self):
-        """Summarize static AIV sites, including those in a kernel with MC2 tasks."""
+    def dump_plan(self, *, detailed=False):
+        """Summarize static AIV sites. Include verified stages and per-site operands on request."""
         operations = self.aiv_plan if self.mc2_tasks else self.plan
-        return dict(
+        plan = dict(
             protocols=self.protocols,
             blocks=self.blocks,
             mixed=self.mixed,
@@ -53,6 +57,9 @@ class DistributedSource:
             waits=tuple(op for op in operations if op in {"drain", "wait_until"}),
             explicit_commits=sum(op == "commit" for op in operations),
         )
+        if detailed:
+            plan.update(sites=deepcopy(self.aiv_sites), stages=deepcopy(self.plan_stages))
+        return plan
 
 
 @dataclass(kw_only=True)
@@ -116,7 +123,7 @@ def lower_distributed(
     if not has_distributed_calls(func):
         raise ValueError("Expected a distributed kernel with communication operations")
 
-    with context.target:
+    with context.target, capture_stages() as stages:
         host, device, params, target, target_host = lower_to_host_device_ir(func, context, runtime_only)
         device = _prepare_device_codegen_mod(device)
         if len(device.functions) != 1:
@@ -163,8 +170,9 @@ def lower_distributed(
         if signals & zeros:
             raise ValueError("Signal epochs must be nonzero")
         protocols, aiv_plan, lanes = (), (), 1
+        sites = []
         if aiv_ops or not mc2:
-            kernel, protocols, aiv_plan, lanes = prepare_aiv_comm(kernel)
+            kernel, protocols, aiv_plan, lanes = prepare_aiv_comm(kernel, sites=sites)
             if not aiv_plan:
                 raise ValueError("Expected an explicit AIV communication operation")
         plan = aiv_plan
@@ -225,6 +233,8 @@ def lower_distributed(
         lanes=lanes,
         mc2_tasks=mc2_tasks,
         aiv_plan=aiv_plan,
+        aiv_sites=tuple(sites),
+        plan_stages=stages,
     )
     return DistributedArtifact(
         host, device, params, kernel_source, rt_mod=rt_mod, target=target, target_host=target_host, communication=source

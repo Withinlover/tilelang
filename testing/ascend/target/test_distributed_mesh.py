@@ -63,6 +63,9 @@ def test_real_mesh_jit(backend, monkeypatch, tmp_path):
     monkeypatch.setattr(JITKernel, "_compile_artifact", lambda *_: pytest.fail("unexpected recompile"))
     restored = tilelang.compile(pull, target="ascend", execution_backend=backend)
     assert restored.artifact.communication == dist_source
+    details = restored.artifact.communication.dump_plan(detailed=True)
+    assert details == dist_source.dump_plan(detailed=True)
+    assert details["sites"][0]["remote"]["buffer"] == "A"
     assert type(restored.adapter) is type(kernel.adapter)
     assert len(restored.params) == 2
 
