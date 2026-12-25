@@ -1,6 +1,8 @@
 """Check CommRW completion domains in straight-line TIR before device export."""
 
-from tvm import arith, ir, tirx
+import warnings
+
+from tvm import DataType, arith, ir, tirx
 
 from .distributed import _name
 
@@ -70,6 +72,78 @@ def _lane_count(kernel, analyzer):
     return lanes
 
 
+def _local_region(op):
+    """Only the local GM operand stays live. Inline values are sampled at issue."""
+    base, offset, count, _ = op.args[3].args
+    width = DataType(base.type_annotation.element_type.dtype).bits // 8
+    return base, offset * width, count * width
+
+
+def _check_local_access(stmt, outstanding, analyzer):
+    """Check byte ranges on the split kernel, including scalar DCache bypass and MTE copies."""
+    live = [(*_local_region(op), _name(op)) for op in outstanding if _name(op) != "v3_write_value"]
+    if not live:
+        return
+
+    def position(expr):
+        value = analyzer.simplify(expr)
+        return int(value) if isinstance(value, tirx.IntImm) else value
+
+    def check(base, start, size, writes, rows=None, stride=None):
+        for data, offset, length, kind in live:
+            # A put can share its immutable source with other readers.
+            if not data.same_as(base) or (not writes and kind != "v3_read"):
+                continue
+            end = offset + length
+            first = start
+            row = 0
+            if rows is not None and not analyzer.can_prove(rows == 1):
+                # Find the first DMA row whose end is past the live start.
+                # A flat element count includes gaps and misses later rows.
+                row = tirx.max(0, (offset - start - size) // stride + 1)
+                first = start + row * stride
+            overlap = tirx.all(first < end, first + size > offset)
+            if rows is not None:
+                overlap = tirx.all(overlap, row < rows, size > 0)
+            if analyzer.can_prove(tirx.Not(overlap)):
+                continue
+            action = "write" if writes else "read"
+            message = f"Local {action} of {base.name} before T.drain for CommRW {kind[3:]} on bytes [{position(offset)}, {position(end)})"
+            if analyzer.can_prove(overlap):
+                raise ValueError(message)
+            warnings.warn(f"Cannot rule out an overlap: {message}", stacklevel=2)
+
+    def access(node, writes, rows=None, size=None, stride=None):
+        buf = node.buffer
+        if buf.scope() == "global":
+            width = DataType(buf.dtype).bits // 8
+            offset = buf.offset_of(node.indices)[0]
+            check(buf.data, tirx.Cast("int64", offset) * width, width if size is None else size, writes, rows, stride)
+
+    address_bases = set()
+
+    def visit(node):
+        name = _name(node)
+        if isinstance(node, (tirx.BufferLoad, tirx.BufferStore)) and node.id_ not in address_bases:
+            access(node, isinstance(node, tirx.BufferStore))
+        elif name == "tirx.address_of":
+            # Only the base denotes an address. Its indices can still load GM.
+            address_bases.add(node.args[0].id_)
+        elif name in ("tl.ascend_read_gm_bypass_dcache", "tl.ascend_write_gm_bypass_dcache"):
+            access(node.args[0].args[0], name == "tl.ascend_write_gm_bypass_dcache")
+        elif name in ("v3_read", "v3_write", "v3_write_notify"):
+            check(*_local_region(node), name == "v3_read")
+        elif name in ("tl.ascend_copy_gm_to_ubuf", "tl.ascend_copy_ubuf_to_gm"):
+            # LowerIntrin has replaced tvm_access_ptr by address_of. The
+            # original row count, row bytes and GM stride remain on the DMA.
+            writes = name == "tl.ascend_copy_ubuf_to_gm"
+            gm = node.args[0 if writes else 1].args[0]
+            access(gm, writes, node.args[3], node.args[4], node.args[6 if writes else 9])
+        return True
+
+    tirx.stmt_functor.pre_order_visit(stmt, visit)
+
+
 def prepare_aiv_comm(kernel):
     required, verified, tails = set(), set(), set()
     write_only_drains = set()
@@ -96,6 +170,8 @@ def prepare_aiv_comm(kernel):
                 for item in submitted:
                     if ir.structural_equal(item.args[0], op.args[0]) and not same_domain(item, op):
                         raise ValueError("Drain the channel before reusing its workspace for different peers or lanes")
+            if (submitted or pending) and isinstance(stmt, (tirx.Evaluate, tirx.Bind, tirx.BufferStore)):
+                _check_local_access(stmt, submitted + pending, analyzer)
             if name in {"v3_read", "v3_write"} and int(op.args[_MODE]) == 0:
                 pending.append(op)
                 continue

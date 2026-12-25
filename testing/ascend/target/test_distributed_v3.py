@@ -173,6 +173,115 @@ def test_independent_work_after_commit():
     assert export_source(kernel, backend="aiv_comm").plan == ("write", "commit", "drain")
 
 
+@pytest.mark.parametrize("case", ["load", "store", "copy_from", "copy_to", "notify", "inline", "alias"])
+def test_local_access_before_drain(case):
+    @T.prim_func
+    def kernel(x: T.Tensor((64,), "int32"), y: T.Tensor((64,), "int32"), flag: T.Tensor((8,), "uint64")):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            p = 1 - rank
+            ch = T.channel(p, protocol="ub_ctp")
+            ub = T.alloc_shared((16,), "int32")
+            if case == "copy_to":
+                T.copy(x[:16], ub)
+            if case == "notify":
+                T.write(ch, y[16:32], T.remote(x[:16], peer=p), notify=(T.remote(flag[0], peer=p), 1))
+            elif case in ("store", "copy_to"):
+                T.write(ch, y[16:32], T.remote(x[:16], peer=p))
+            else:
+                T.read(ch, T.remote(x[:16], peer=p), y[16:32], commit=False)
+                T.commit(ch)
+            if case == "load":
+                x[0] = y[31]
+            elif case == "copy_from":
+                T.copy(y[24:40], ub)
+            elif case == "copy_to":
+                T.copy(ub, y[8:24])
+            elif case == "inline":
+                T.write(ch, y[16], T.remote(flag[0], peer=p))
+            elif case == "alias":
+                view = tilelang.tvm.tirx.decl_buffer((16,), "int32", data=y.data, elem_offset=16)
+                view[0] = 1
+            else:
+                y[16] = 1
+            T.drain(ch)
+
+    with pytest.raises(ValueError, match=r"before T\.drain.*bytes \[64, 128\)"):
+        export_source(kernel)
+
+
+@pytest.mark.parametrize("staged", [True, False])
+def test_overlapping_transfers_before_drain(staged):
+    @T.prim_func
+    def kernel(x: T.Tensor((64,), "int32"), y: T.Tensor((64,), "int32")):
+        with T.Kernel(1, mesh=(3,)) as (rank, bx):
+            p, q = (rank + 1) % 3, (rank + 2) % 3
+            a = T.channel(p, protocol="ub_ctp")
+            b = T.channel(q, protocol="ub_ctp")
+            if staged:
+                T.read(a, T.remote(x[:16], peer=p), y[16:32], commit=False)
+                T.write(a, y[24:40], T.remote(x[16:32], peer=p), commit=False)
+                T.commit(a)
+            else:
+                T.write(a, y[16:32], T.remote(x[:16], peer=p))
+                T.write(b, y[16:32], T.remote(x[:16], peer=q))
+                T.drain(b)
+                T.read(b, T.remote(x[:16], peer=q), y[24:40])
+                T.drain(b)
+            T.drain(a)
+
+    action = "read" if staged else "write"
+    with pytest.raises(ValueError, match=f"Local {action} of y before T.drain"):
+        export_source(kernel)
+
+
+def test_disjoint_and_read_only_access_before_drain():
+    @T.prim_func
+    def kernel(x: T.Tensor((64,), "int32"), y: T.Tensor((64,), "int32")):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            p = 1 - rank
+            ch = T.channel(p, protocol="ub_ctp")
+            ub = T.alloc_shared((16,), "int32")
+            T.read(ch, T.remote(x[:16], peer=p), y[16:32])
+            T.write(ch, y[:16], T.remote(y[16:32], peer=p))
+            T.copy(y[:16], ub)
+            y[32] = y[15]
+            T.drain(ch)
+            y[0] = y[16]
+
+    assert export_source(kernel).plan == ("read", "write", "drain")
+
+
+@pytest.mark.parametrize("column", [0, 8])
+def test_strided_copy_before_drain(column):
+    @T.prim_func
+    def kernel(x: T.Tensor((8,), "int32"), y: T.Tensor((2, 16), "int32")):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            ch = T.channel(1 - rank, protocol="ub_ctp")
+            ub = T.alloc_shared((2, 8), "int32")
+            T.read(ch, T.remote(x[:], peer=1 - rank), y[1, :8])
+            T.copy(y[:, column : column + 8], ub)
+            T.drain(ch)
+
+    if column == 0:
+        with pytest.raises(ValueError, match="y.*before.*drain"):
+            export_source(kernel)
+    else:
+        assert export_source(kernel).plan == ("read", "drain")
+
+
+def test_unresolved_access_before_drain():
+    @T.prim_func
+    def kernel(x: T.Tensor((32,), "int32"), y: T.Tensor((32,), "int32")):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            ch = T.channel(1 - rank, protocol="ub_ctp")
+            T.read(ch, T.remote(x[:16], peer=1 - rank), y[:16])
+            x[0] = y[rank * 16]
+            T.drain(ch)
+
+    with pytest.warns(UserWarning, match="Cannot rule out an overlap.*y before T.drain"):
+        assert export_source(kernel).plan == ("read", "drain")
+
+
 def test_retired_v3_forms():
     for name in (
         "comm_batch",
