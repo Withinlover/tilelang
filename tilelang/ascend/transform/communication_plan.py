@@ -32,15 +32,21 @@ def capture_stages():
         _STAGES.reset(token)
 
 
-def _sites(body):
+def _sites(body, *, observe=None):
     """Keep lexical occurrences, including separate uses of a shared Call."""
     sites = []
-    guards, loops = [], []
+    guards, loops, cores = [], [], ["vector"]
+    types = ["tirx.Call", "tirx.IfThenElse", "tirx.For", "tirx.While"]
+    addresses = set()
+    if observe is not None:
+        types.extend(["tirx.SBlock", "tirx.AttrStmt", "tirx.BufferLoad"])
 
     def walk(stmt):
-        tirx.stmt_functor.ir_transform(stmt, enter, leave, ["tirx.Call", "tirx.IfThenElse", "tirx.For", "tirx.While"])
+        tirx.stmt_functor.ir_transform(stmt, enter, leave, types)
 
     def enter(node):
+        if observe is not None and _op_name(node) == "tirx.address_of":
+            addresses.add(node.args[0].id_)
         if isinstance(node, tirx.IfThenElse):
             walk(tirx.Evaluate(node.condition))
             guards.append(node.condition)
@@ -51,6 +57,8 @@ def _sites(body):
             guards.pop()
             return node
         if isinstance(node, tirx.While):
+            if observe is not None:
+                observe(node, None, guards, loops, cores[-1])
             walk(tirx.Evaluate(node.condition))
             guards.append(node.condition)
             walk(node.body)
@@ -58,12 +66,26 @@ def _sites(body):
             return node
         if isinstance(node, tirx.For):
             loops.append((node.loop_var, node.min, node.extent, node.step))
+            if observe is not None and node.kind != tirx.ForKind.SERIAL:
+                observe(node, None, guards, loops, cores[-1])
+        if isinstance(node, tirx.SBlock) and node.name_hint in ("CUBE", "VECTOR"):
+            cores.append(node.name_hint.lower())
 
     def leave(node):
         if isinstance(node, tirx.For):
             loops.pop()
-        elif _op_name(node) in _AIV:
-            sites.append((node, tuple(guards), tuple(loops)))
+        elif isinstance(node, tirx.SBlock) and node.name_hint in ("CUBE", "VECTOR"):
+            cores.pop()
+        elif isinstance(node, tirx.BufferLoad):
+            if node.id_ not in addresses and node.buffer.scope() == "global":
+                observe(node, None, guards, loops, cores[-1])
+        elif isinstance(node, (tirx.Call, tirx.AttrStmt)):
+            index = None
+            if _op_name(node) in _AIV:
+                index = len(sites)
+                sites.append((node, tuple(guards), tuple(loops)))
+            if observe is not None:
+                observe(node, index, guards, loops, cores[-1])
 
     walk(body)
     return sites

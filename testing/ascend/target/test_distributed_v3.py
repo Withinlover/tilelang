@@ -135,6 +135,8 @@ def test_hybrid():
     assert write["kind"] == "write_notify" and write["drain_id"] == drain["id"]
     assert write["signal"]["buffer"] == wait["signal"]["buffer"] == "Flag"
     assert write["epoch"] == wait["epoch"] == 7
+    graph = dist_source.verify_communication()
+    assert sum(e["kind"] == "local_data" for e in graph["edges"]) == 4
 
 
 def test_window_wait_only():
@@ -147,6 +149,9 @@ def test_window_wait_only():
     assert a.plan == ("wait_until",)
     assert a.protocols == ("ub_ctp",)
     assert a.window_params == a.signal_params == (0,)
+    assert a.dump_plan(detailed=True)["dependencies"]["unverified"]
+    with pytest.raises(ValueError, match="external signal"):
+        a.verify_communication()
     assert a.source.index("tl_commrw::wait_flag(") < a.source.index("asc_sync_data_barrier(DSB_DDR)") < a.source.index("PIPE_S, PIPE_MTE2")
 
 
@@ -406,6 +411,8 @@ def test_multi_peer():
     assert sites[2]["kind"] == "write_value" and sites[2]["value"] == 17
     assert sites[-1]["kind"] == "atomic_load" and sites[-1]["signal"]["buffer"] == "F"
     assert sites[0]["loops"][0]["extent"] == 3
+    graph = a.verify_communication()
+    assert sum(e["kind"] == "publish" for e in graph["edges"]) == 12
 
 
 def test_default_workspace():

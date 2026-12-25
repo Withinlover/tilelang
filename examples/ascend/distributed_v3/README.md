@@ -145,11 +145,43 @@ write = next(site for site in plan["sites"] if site["kind"] == "write_notify")
 print(write["local"], write["remote"], plan["sites"][write["drain_id"]])
 ```
 
-`sites` lists static AIV operations in device IR order. IDs are zero-based within this list. For each CommRW transfer, `commit_id` points to its explicit commit or is null for immediate submission. `drain_id` identifies local completion on the matching channel. The outgoing notification and the incoming wait in this example belong to different ranks. The plan does not establish cross-rank visibility.
+`sites` lists static AIV operations in device IR order. IDs are zero-based within this list. For each CommRW transfer, `commit_id` points to its explicit commit or is null for immediate submission. `drain_id` identifies local completion on the matching channel. Use the dependency graph to find the remote rank that satisfies a wait.
 
 Regions use byte offsets and sizes. Symbolic values retain their TIR expressions. Check `guards`, `loops` and any `unresolved_accesses` before interpreting a site as a runtime transfer. A workspace allocation ID is local to the plan. MC2 tasks remain in `source.mc2_tasks`. Borrowed `peer_offsets` copies use ordinary DMA and do not create AIV plan entries.
 
 `stages` lists the registered operations after region preparation, Team expansion, scheduling (when enabled), and Comm lowering. Ordered functions bypass automatic scheduling. The compiler checks operation order, operands and control flow across each protected pass. An explicit loop unroll between passes can legitimately change the number of sites. Export also checks the batch tail and read handoff on each drain.
+
+### Check dependencies across ranks
+
+For the same `sharded_linear` export, inspect the graph or require all modeled checks to pass.
+
+```python
+graph = plan["dependencies"]
+print(graph["unverified"])
+for edge in graph["edges"]:
+    if edge["kind"] == "publish":
+        send = graph["nodes"][edge["source"]]
+        wait = graph["nodes"][edge["target"]]
+        print(send["rank"], "->", wait["rank"], wait["signal"], wait["epoch"])
+
+source.verify_communication()  # Raises ValueError if analysis is unavailable or incomplete.
+```
+
+Each node represents one operation after specializing ranks, blocks, guards and serial loop iterations. Edge endpoints index `nodes`. A node's `site` indexes `sites` and is null for local instructions. In this example, flag 2 hands the fetched tile from Vector to Cube and flag 3 hands the result back to Vector.
+
+| Edge | Meaning |
+| --- | --- |
+| `order` | Issue order within one rank, block and core. Asynchronous work can still be in flight. |
+| `submit`, `local_completion` | A request reaches its explicit commit or local drain. |
+| `local_data`, `pipe`, `cross_core` | Matching local transfer regions, pipe events and mode-4 Cube/Vector flags. |
+| `handoff` | A matching cross-core flag brackets a GM producer and consumer at the same starting address. |
+| `publish` | A notification or value write satisfies an equality wait on the destination rank, signal buffer, byte offset and epoch. |
+| `consume` | A matched wait precedes a covered payload read from the corresponding notified write. |
+| `reuse` | The previous reader finishes before the next write to the same region. A sender-side drain alone cannot establish this. |
+
+The analysis covers one launch with fresh signal slots. It assumes that a signal buffer published inside the kernel has all its publishers there. Export rejects invalid peers, contradictory slots or epochs on such buffers, and cycles in the resolved graph. A wait on an externally supplied signal remains exportable. Inspect `unverified` for that case, ambiguous publishers, missing handoffs, or insufficient evidence for visibility or reuse. A relaxed atomic load never establishes an acquire.
+
+The verifier tracks direct UB_MEM pulls, single-burst UB/GM transfers, scalar bypass loads and CommRW source reads. Cube operations provide issue order and explicit flag dependencies. General aliasing, arbitrary compute, MC2 tasks, mapped peer copies and earlier launches are outside this analysis. Dynamic expressions, multiple AIV issuers per block or exceeding the 4096-step expansion budget can leave the graph empty with a diagnostic. Use device tests to check runtime behavior.
 
 ### Choose the number of UB_CTP lanes
 

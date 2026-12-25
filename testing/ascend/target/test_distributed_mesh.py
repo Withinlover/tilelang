@@ -66,6 +66,7 @@ def test_real_mesh_jit(backend, monkeypatch, tmp_path):
     details = restored.artifact.communication.dump_plan(detailed=True)
     assert details == dist_source.dump_plan(detailed=True)
     assert details["sites"][0]["remote"]["buffer"] == "A"
+    assert details["dependencies"]["nodes"] == dist_source.verify_communication()["nodes"]
     assert type(restored.adapter) is type(kernel.adapter)
     assert len(restored.params) == 2
 
@@ -167,6 +168,7 @@ def test_mixed_mesh_prefixes_both_coordinates_and_preserves_default_sid():
     output = export_source(paired, backend=BACKEND)
     assert output.mesh_shape == (2, 2) and output.blocks == 2 and output.mixed
     assert output.plan == ("pull",)
+    assert output.dump_plan(detailed=True)["dependencies"]["unverified"]
     assert "asc_get_sub_block_id()" in output.source
     assert "if (asc_get_sub_block_id() == 0)" not in output.source
 
