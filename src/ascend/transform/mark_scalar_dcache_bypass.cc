@@ -1,11 +1,13 @@
 /*!
  * \file mark_scalar_dcache_bypass.cc
  * \brief Rewrite scalar BufferLoad/BufferStore on global buffers that have
- * writes (either scalar BufferStore or MTE copy) into explicit
+ * writes (scalar stores, MTE copies or communication) into explicit
  * ascend_read/write_gm_bypass_dcache Call nodes.
  *
  * Read-only inputs use dcache unless another agent may publish to them.
  */
+
+#include <unordered_set>
 
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/tirx/analysis.h>
@@ -25,6 +27,9 @@ using namespace ffi;
 
 namespace {
 
+using VarSet = std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual>;
+constexpr const char *kPeerWrites = "tl.comm.peer_writes";
+
 /*!
  * \brief Check whether a Var points to a global-memory buffer.
  */
@@ -41,26 +46,37 @@ bool IsGlobalBufferVar(const Var &var) {
  *  - MTE copy ops (ascend_copy_ubuf_to_gm / ascend_copy_matrix_cc_to_gm)
  *    whose destination is a global buffer.
  */
-std::unordered_set<const VarNode *>
-CollectGlobalWriteBufferVars(const PrimFunc &f) {
-  std::unordered_set<const VarNode *> write_vars;
+VarSet CollectGlobalWriteBufferVars(const PrimFunc &f) {
+  VarSet write_vars;
+  // The mesh analysis records storage identities for the entire function,
+  // including remote destinations that are locally read-only. This also
+  // protects views and loads before a wait.
+  const auto peer_writes = f->GetAttr<Array<Var>>(kPeerWrites);
+  if (peer_writes) {
+    for (const Var &var : peer_writes.value())
+      write_vars.insert(var);
+  }
 
-  bool external_writes = false;
+  bool unknown_writes = false;
   PostOrderVisit(f->body, [&](const ObjectRef &n) {
     if (const auto *store = n.as<BufferStoreNode>()) {
       if (IsGlobalBufferVar(store->buffer->data)) {
-        write_vars.insert(store->buffer->data.get());
+        write_vars.insert(store->buffer->data);
       }
     }
     if (const auto *call = n.as<CallNode>()) {
-      // A waiter need not name the payload. An external writer can change
-      // even a read-only parameter, including views of the same allocation.
+      // Device-local and MC2 waits do not identify the published payload.
+      // For V3, absence of the annotation means coverage was not proved.
       if (const auto *op = call->op.as<OpNode>()) {
-        external_writes |=
-            call->op.same_as(ascend_comm_wait_flag_impl()) ||
+        unknown_writes |=
             call->op.same_as(ascend_ubmem_wait_until_local_impl()) ||
-            call->op.same_as(ascend_comm_read_impl()) ||
-            op->name == "tl.distributed.mc2_wait";
+            op->name == "tl.distributed.mc2_wait" ||
+            (!peer_writes &&
+             (call->op.same_as(ascend_comm_read_impl()) ||
+              call->op.same_as(ascend_comm_wait_flag_impl()) ||
+              call->op.same_as(ascend_comm_write_impl()) ||
+              call->op.same_as(ascend_comm_write_value_impl()) ||
+              call->op.same_as(ascend_comm_write_with_notify_impl())));
       }
       if (!call->op.same_as(ascend_copy_ubuf_to_gm()) &&
           !call->op.same_as(ascend_copy_matrix_cc_to_gm())) {
@@ -79,16 +95,16 @@ CollectGlobalWriteBufferVars(const PrimFunc &f) {
       if (!data_var)
         return;
       if (IsGlobalBufferVar(GetRef<Var>(data_var))) {
-        write_vars.insert(data_var);
+        write_vars.insert(GetRef<Var>(data_var));
       }
     }
   });
 
-  if (external_writes) {
+  if (unknown_writes) {
     PostOrderVisit(f->body, [&](const ObjectRef &n) {
       if (const auto *load = n.as<BufferLoadNode>()) {
         if (IsGlobalBufferVar(load->buffer->data))
-          write_vars.insert(load->buffer->data.get());
+          write_vars.insert(load->buffer->data);
       }
     });
   }
@@ -99,12 +115,13 @@ CollectGlobalWriteBufferVars(const PrimFunc &f) {
 
 class ScalarDcacheBypassRewriter : public StmtExprMutator {
 public:
-  explicit ScalarDcacheBypassRewriter(
-      std::unordered_set<const VarNode *> bypass_vars)
+  explicit ScalarDcacheBypassRewriter(VarSet bypass_vars)
       : bypass_vars_(std::move(bypass_vars)) {}
 
   static PrimFunc Rewrite(PrimFunc f) {
     auto write_vars = CollectGlobalWriteBufferVars(f);
+    if (f->GetAttr<Array<Var>>(kPeerWrites))
+      f = tvm::WithoutAttr(std::move(f), kPeerWrites);
     if (write_vars.empty()) {
       // No global buffers have writes → nothing to do.
       return f;
@@ -115,7 +132,7 @@ public:
   }
 
 private:
-  std::unordered_set<const VarNode *> bypass_vars_;
+  VarSet bypass_vars_;
   bool inside_vf_{false};
 
   bool ShouldBypass(const Buffer &buffer) const {
@@ -123,7 +140,7 @@ private:
       return false;
     if (!IsGlobalBufferVar(buffer->data))
       return false;
-    return bypass_vars_.count(buffer->data.get()) > 0;
+    return bypass_vars_.count(buffer->data) > 0;
   }
 
   PrimExpr MakeAddressOf(PrimExpr load) const {
@@ -141,10 +158,15 @@ private:
   }
 
   PrimExpr VisitExpr_(const CallNode *op) final {
-    // Taking an address is not a scalar load. In particular, control word
-    // loads and waits already select a bypass access explicitly.
-    if (op->op.same_as(tirx::builtin::address_of()))
+    // Keep the address base intact. Its indices can still load a DMA result.
+    if (op->op.same_as(tirx::builtin::address_of())) {
+      if (const auto *base = op->args[0].as<BufferLoadNode>()) {
+        PrimExpr addr = StmtExprMutator::VisitExpr_(base);
+        if (!addr.same_as(op->args[0]))
+          return Call(op->dtype, op->op, {addr}, op->annotations, op->span);
+      }
       return GetRef<PrimExpr>(op);
+    }
     return StmtExprMutator::VisitExpr_(op);
   }
 
@@ -155,7 +177,7 @@ private:
           << "ScalarDcacheBypass: predicated buffer load not implemented";
       // Replace with: ascend_read_gm_bypass_dcache(address_of(BufferLoad))
       return Call(op->dtype, ascend_read_gm_bypass_dcache(),
-                  {MakeAddressOf(GetRef<PrimExpr>(op))});
+                  {MakeAddressOf(StmtExprMutator::VisitExpr_(op))});
     }
     return StmtExprMutator::VisitExpr_(op);
   }
@@ -170,8 +192,8 @@ private:
       // Replace with:
       //   Evaluate(ascend_write_gm_bypass_dcache(address_of(BufferLoad),
       //                                           value))
-      auto addr =
-          MakeAddressOf(BufferLoad(op->buffer, op->indices, op->predicate));
+      auto addr = MakeAddressOf(
+          BufferLoad(op->buffer, {VisitExpr(op->indices[0])}, op->predicate));
       auto call = Call(DataType::Void(), ascend_write_gm_bypass_dcache(),
                        {addr, VisitExpr(op->value)});
       return Evaluate(call);

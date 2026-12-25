@@ -1,16 +1,18 @@
 """Bounded static verification of one Ascend mesh launch, before device codegen."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from graphlib import CycleError, TopologicalSorter
 from itertools import groupby, product
+from math import prod
 
 from tvm import DataType, arith, tirx
 
 from .communication_plan import _sites
-from .distributed import _name
+from .distributed import _name, preserves_order
 
 # These are analysis limits, not device or DSL restrictions.
 _LIMIT = 4096
+_SIGNALS = {"v3_wait": "wait_until", "v3_write_value": "write_value", "v3_write_notify": "write_notify"}
 _LOCAL = {
     "tl.ascend_copy_gm_to_cbuf": "gm_to_l1",
     "tl.ascend_gemm_l1": "gemm",
@@ -30,9 +32,10 @@ class _Unresolved(Exception):
     """A dynamic trace cannot support a closed-world conclusion."""
 
 
-def _instances(kernel, world, sites, *, queues_only=False):
-    """Specialize original expressions by Var identity, in dynamic loop order."""
+def _instances(kernel, world, sites=None, *, queues_only=False):
+    """Specialize by Var identity. Before splitting, only expand signal operations."""
     events, axes = [], {}
+    grid = []
     analyzer = arith.Analyzer()
     values = {}
     budget = _LIMIT
@@ -43,6 +46,7 @@ def _instances(kernel, world, sites, *, queues_only=False):
             if op.attr_key == "thread_extent":
                 if op.node.thread_tag == "blockIdx.x":
                     axes[op.node.var] = True
+                    grid.append(op.value)
                 elif op.node.thread_tag == "cthread":
                     if not analyzer.can_prove(op.value == 1):
                         unsupported.append("Multiple AIV issuers per block")
@@ -50,6 +54,8 @@ def _instances(kernel, world, sites, *, queues_only=False):
         elif isinstance(op, (tirx.For, tirx.While)):
             unsupported.append("Non-serial or data-dependent loop")
         elif isinstance(op, tirx.BufferLoad) or site is not None or _name(op) in _LOCAL:
+            if sites is None and _name(op) not in _SIGNALS:
+                return
             if queues_only and (site is None or "workspace" not in sites[site]):
                 return
             events.append((op, site, tuple(guards), tuple(loops), core))
@@ -57,7 +63,12 @@ def _instances(kernel, world, sites, *, queues_only=False):
     _sites(kernel.body, observe=observe)
     if unsupported:
         raise _Unresolved(unsupported[0])
-    blocks = int(kernel.attrs["thread_extent"]["blockIdx.x"])
+    if sites is None:
+        if len(grid) != 1 or not isinstance(grid[0], tirx.IntImm):
+            raise _Unresolved("Unknown block grid before device split")
+        blocks = int(grid[0])
+    else:
+        blocks = int(kernel.attrs["thread_extent"]["blockIdx.x"])
     if world * blocks > _LIMIT:
         raise _Unresolved("Rank and block expansion exceeds the analysis limit")
 
@@ -113,7 +124,9 @@ def _instances(kernel, world, sites, *, queues_only=False):
                 if budget < 0:
                     raise _Unresolved("Communication trace exceeds the analysis limit")
                 if all(integer(cond) for cond in guards):
-                    if isinstance(op, tirx.BufferLoad):
+                    if sites is None:
+                        kind, args = _SIGNALS[_name(op)], op.args
+                    elif isinstance(op, tirx.BufferLoad):
                         kind, args = "cached_load", (op,)
                     else:
                         kind, args = sites[site]["kind"] if site is not None else _LOCAL[_name(op)], op.args
@@ -129,6 +142,75 @@ def _region(arg, integer):
     base, offset, count, _ = arg.args
     width = DataType(base.type_annotation.element_type.dtype).bits // 8
     return base, dict(buffer=base.name, byte_offset=integer(offset) * width, nbytes=integer(count) * width)
+
+
+def _signal(node, args, integer):
+    if node["kind"] == "wait_until":
+        flag, epoch = args[:2]
+        dst = node["rank"]
+    else:
+        target, epoch = args[4:6] if node["kind"] == "write_notify" else args[2:4]
+        flag, peer = target.args
+        dst = integer(peer)
+    base, signal = _region(flag, integer)
+    node.update(signal=signal, epoch=integer(epoch))
+    return dst, base, signal["byte_offset"]
+
+
+def _internal_waits(func):
+    """Every wait must have exactly one publisher in this mesh launch."""
+    world = prod(int(n) for n in func.attrs["tl.distributed.mesh_shape"])
+    publishers, waits = Counter(), set()
+    try:
+        for node, args, integer in _instances(func, world):
+            key = _signal(node, args, integer)
+            token = (*key, node["epoch"])
+            if node["kind"] == "wait_until":
+                waits.add(token)
+            else:
+                publishers[token] += 1
+    except _Unresolved:
+        return False
+    return all(publishers[token] == 1 for token in waits)
+
+
+@tirx.transform.prim_func_pass(opt_level=0, name="tl.AnnotatePeerWrites")
+def annotate_peer_writes(func, _mod, _ctx):
+    """Pass the complete set of externally writable storage to the scalar rewriter."""
+    if not preserves_order(func) or "tl.distributed.mesh_shape" not in func.attrs:
+        return func
+    if func.attrs.get("tl.non_restrict_params") or not func.attrs.get("tirx.noalias", True):
+        return func
+
+    # Mesh arguments are distinct at launch. A view retains its storage Var
+    # across flattening. Unknown pointer bindings invalidate this assumption.
+    parameters = {buf.data for buf in func.buffer_map.values()}
+    writes = {}
+    wait = opaque = False
+
+    def visit(node):
+        nonlocal wait, opaque
+        if isinstance(node, tirx.Bind) and node.var.dtype == "handle":
+            opaque = True
+        elif isinstance(node, tirx.Call):
+            name = _name(node)
+            if name == "region":
+                base, _, _, access = node.args
+                if base not in parameters or not isinstance(access, tirx.IntImm):
+                    opaque = True
+                elif int(access) & 2:
+                    # Includes read destinations, remote puts, notifications
+                    # and control words. Use the same set on every rank.
+                    writes[base] = None
+            elif name == "v3_wait":
+                wait = True
+            elif name.startswith(("mc2_", "tl.atomic_")) or name in ("tirx.call_extern", "tl.ascend_control_store"):
+                opaque = True
+
+    tirx.stmt_functor.post_order_visit(func.body, visit)
+    if opaque or not writes or (wait and not _internal_waits(func)):
+        return func
+    return func.with_attr("tl.comm.peer_writes", list(writes))
 
 
 def _local(ptr, integer):
@@ -213,18 +295,9 @@ def analyze_dependencies(kernel, world, sites):
                     producers[issuer, base, area["byte_offset"]] = idx
 
             if kind in ("write_notify", "write_value", "wait_until"):
-                if kind == "wait_until":
-                    flag, epoch = args[:2]
-                    dst = rank
-                else:
-                    target, epoch = args[4:6] if kind == "write_notify" else args[2:4]
-                    flag, peer = target.args
-                    dst = integer(peer)
-                    if dst != node["peer"]:
-                        raise ValueError(f"Notification and payload peers differ at site #{site}")
-                base, signal = _region(flag, integer)
-                key = (dst, base, signal["byte_offset"])
-                node.update(signal=signal, epoch=integer(epoch))
+                key = _signal(node, args, integer)
+                if kind != "wait_until" and key[0] != node["peer"]:
+                    raise ValueError(f"Notification and payload peers differ at site #{site}")
                 if kind == "wait_until":
                     waits.append((idx, key))
                 else:

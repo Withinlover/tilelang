@@ -183,6 +183,20 @@ The analysis covers one launch with fresh signal slots. It assumes that a signal
 
 The verifier tracks direct UB_MEM pulls, single-burst UB/GM transfers, scalar bypass loads and CommRW source reads. Cube operations provide issue order and explicit flag dependencies. General aliasing, arbitrary compute, MC2 tasks, mapped peer copies and earlier launches are outside this analysis. Dynamic expressions, multiple AIV issuers per block or exceeding the 4096-step expansion budget can leave the graph empty with a diagnostic. Use device tests to check runtime behavior.
 
+### Scalar GM reads and DCache bypass
+
+The Ascend compiler selects scalar cache accesses by backing buffer. For example, after the following read and drain, `Y[1]` uses a bypass load while an independent read-only `Weight[0]` can use DCache.
+
+```python
+T.read(ch, T.remote(X[:], peer=p), Y[:])
+T.drain(ch)
+Out[0] = Y[1] + Weight[0]
+```
+
+The compiler collects write destinations across the entire mesh kernel. These include CommRW read destinations, remote write targets, signal slots and buffers written by local scalar stores or DMA. All views of the same storage share the decision, including scalar loads before a transfer. A write to one slice protects every scalar read of that buffer.
+
+For window waits, the compiler checks that each destination rank, signal buffer, byte offset and epoch has a unique publisher in this launch. External waits, ambiguous or dynamic publication, unresolved aliases, device-local waits and MC2 waits retain conservative bypass. This uses the same single-launch assumptions as the dependency checks above. Cache selection never replaces a required drain, wait or pipeline handoff.
+
 ### Inspect UB and CommRW queue demand
 
 Use the same `sharded_linear` export to inspect resource usage before launching the kernel.

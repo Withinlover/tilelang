@@ -17,6 +17,7 @@ from tilelang.backend.pass_pipeline.pipeline_utils import (
 from . import transform as ascend_transform
 from .target import target_is_pto
 from .transform import communication_plan
+from .transform.communication_dependencies import annotate_peer_writes
 from .transform.distributed import add_launch_record, has_distributed_calls, prepare_distributed, preserves_order
 
 _MERGE_UB_ALIGNMENT = 32
@@ -212,6 +213,8 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     if allow_global_thread_synchronization(pass_ctx=pass_ctx):
         mod = ascend_transform.AscendThreadSync("global")(mod)
     mod = tilelang.transform.AnnotateDeviceRegions()(mod)
+    if has_ordered:
+        mod = annotate_peer_writes(mod)
     mod = ascend_transform.MarkScalarDcacheBypass()(mod)
     mod = tilelang.transform.SplitHostDevice()(mod)
     mod = tilelang.transform.AnnotateReadOnlyParams()(mod)
