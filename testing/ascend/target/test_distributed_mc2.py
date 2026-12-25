@@ -147,7 +147,8 @@ def test_mc2_with_both_aiv_protocols(backend):
     a = export_source(kernel, backend=backend)
     assert a.protocols == ("ub_mem", "ub_ctp") and a.lanes == 2
     assert a.aiv_plan == ("pull", "read", "drain") and a.plan == ("mc2_all_reduce",)
-    assert [s["kind"] for s in a.dump_plan(detailed=True)["sites"]] == ["pull", "read", "drain"]
+    assert a.dump_plan()["operations"] == a.aiv_plan
+    assert [s["kind"] for s in a.aiv_sites] == ["pull", "read", "drain"]
     assert {a.device_params[i] for i in a.window_params} == {"x", "inbox"}
     assert set(a.device_params) == {"x", "inbox", "y"}
     preamble = a.source.split("#include <tl_templates/ascend/distributed_mc2.h>")[0]

@@ -1,8 +1,5 @@
 """Check static AIV communication sites and describe the verified device plan."""
 
-from contextlib import contextmanager
-from contextvars import ContextVar
-
 from tvm import DataType, ir, tirx
 
 from .distributed import _COMM_OPS, _name, _op_name, preserves_order
@@ -18,18 +15,6 @@ _TEAM = {
 }
 _LOWER = {name.removesuffix("_impl"): name for name in _COMM_OPS}
 _AIV = set(_TEAM) | set(_LOWER) | set(_COMM_OPS) | {"tl.distributed.v3_pull", "tl.distributed.v3_read_signal"}
-_STAGES = ContextVar("ascend_communication_stages", default=None)
-
-
-@contextmanager
-def capture_stages():
-    """Collect only serializable summaries for this single-kernel compilation."""
-    stages = {}
-    token = _STAGES.set(stages)
-    try:
-        yield stages
-    finally:
-        _STAGES.reset(token)
 
 
 def _sites(body, *, observe=None):
@@ -120,11 +105,6 @@ def check_stage(before, mod, stage):
                 raise ValueError(f"{func}: {stage} changed communication site #{i} ({name}) operands")
             if not ir.structural_equal(scope, new_scope):
                 raise ValueError(f"{func}: {stage} changed communication site #{i} ({name}) control flow")
-        stages = _STAGES.get()
-        if stages is not None:
-            if stage == "expanded":
-                stages["prepared"] = [str(_op_name(call)) for call, *_ in original]
-            stages[stage] = [str(_op_name(call)) for call, *_ in current]
 
 
 def _check_export(sites, calls, commits, drains):

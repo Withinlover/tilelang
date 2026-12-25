@@ -10,7 +10,6 @@ from tvm import tirx
 
 from tilelang.ascend.backend import _compile_aibin_with_cache
 from tilelang.ascend.transform.communication_dependencies import analyze_dependencies
-from tilelang.ascend.transform.communication_plan import capture_stages
 from tilelang.ascend.transform.communication_resources import QueueBudget, resource_facts, resource_report
 from tilelang.ascend.transform.distributed_mc2 import Mc2Task, describe_mc2_tasks, prepare_mc2_owner, verify_mc2_protocol
 from tilelang.ascend.transform.distributed import _name, has_distributed_calls
@@ -44,16 +43,13 @@ class DistributedSource:
     mc2_tasks: tuple[Mc2Task, ...] = ()
     aiv_plan: tuple[str, ...] = ()
     aiv_sites: tuple[dict, ...] = field(default=(), repr=False, hash=False)
-    plan_stages: dict[str, list[str]] = field(default_factory=dict, repr=False, hash=False)
     dependencies: dict = field(default_factory=dict, repr=False, hash=False)
     resource_facts: dict = field(default_factory=dict, repr=False, hash=False)
 
-    def dump_plan(self, *, detailed=False, queue_budget: QueueBudget | None = None):
-        """Summarize static AIV sites. Include verified stages and per-site operands on request."""
-        if queue_budget is not None and not detailed:
-            raise ValueError("Queue budgets require detailed=True")
+    def dump_plan(self):
+        """Summarize static AIV sites, including those in a kernel with MC2 tasks."""
         operations = self.aiv_plan if self.mc2_tasks else self.plan
-        plan = dict(
+        return dict(
             protocols=self.protocols,
             blocks=self.blocks,
             mixed=self.mixed,
@@ -63,10 +59,6 @@ class DistributedSource:
             waits=tuple(op for op in operations if op in {"drain", "wait_until"}),
             explicit_commits=sum(op == "commit" for op in operations),
         )
-        if detailed:
-            plan.update(sites=deepcopy(self.aiv_sites), stages=deepcopy(self.plan_stages), dependencies=deepcopy(self.dependencies))
-            plan["resources"] = resource_report(self.resource_facts, self.aiv_sites, queue_budget)
-        return plan
 
     def verify_resources(self, *, queue_budget: QueueBudget | None = None):
         """Require a known UB footprint and sufficient calibrated capacity for every active queue."""
@@ -147,7 +139,7 @@ def lower_distributed(
     if not has_distributed_calls(func):
         raise ValueError("Expected a distributed kernel with communication operations")
 
-    with context.target, capture_stages() as stages:
+    with context.target:
         host, device, params, target, target_host = lower_to_host_device_ir(func, context, runtime_only)
         device = _prepare_device_codegen_mod(device)
         if len(device.functions) != 1:
@@ -260,7 +252,6 @@ def lower_distributed(
         mc2_tasks=mc2_tasks,
         aiv_plan=aiv_plan,
         aiv_sites=tuple(sites),
-        plan_stages=stages,
         dependencies=dependencies,
         resource_facts=resources,
     )

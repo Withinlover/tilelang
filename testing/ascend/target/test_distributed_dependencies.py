@@ -33,7 +33,7 @@ def _exchange(case):
 def test_publication_and_consumer():
     source = export_source(_exchange("valid"))
     graph = source.verify_communication()
-    assert graph == source.dump_plan(detailed=True)["dependencies"]
+    assert graph == source.dependencies
     nodes = graph["nodes"]
     pairs = [(nodes[e["source"]], nodes[e["target"]]) for e in graph["edges"] if e["kind"] == "publish"]
     assert {(src["rank"], dst["rank"]) for src, dst in pairs} == {(0, 1), (1, 0)}

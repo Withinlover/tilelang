@@ -30,7 +30,8 @@ def _batches(separate):
 
 def test_shared_queue_across_workspaces():
     source = export_source(_batches(False))
-    resources = source.dump_plan(detailed=True)["resources"]
+    budget = QueueBudget(sq_depth=32, cq_depth=2, costs={"write": (2, 1)})
+    resources = source.verify_resources(queue_budget=budget)
     queues = resources["queues"]
     assert {(q["rank"], q["lane"], q["peer"]) for q in queues} == {(0, 0, 1), (1, 0, 0)}
     assert resources["ub"]["allocated_bytes"] == 1024
@@ -51,7 +52,6 @@ def test_reclamation_and_reservations():
         source.verify_resources(queue_budget=QueueBudget(**limits))
     budget = QueueBudget(**limits, drain_reclaims=True)
     resources = source.verify_resources(queue_budget=budget)
-    assert resources == source.dump_plan(detailed=True, queue_budget=budget)["resources"]
     assert resources["queue_budget"] == dict(sq_available=16, cq_available=1, drain_reclaims=True)
     for q in resources["queues"]:
         assert q["requests"] == 16 and q["peak_requests"] == 8
@@ -118,6 +118,6 @@ def test_dynamic_peer_requires_evidence():
             T.drain(ch)
 
     source = export_source(kernel)
-    assert source.dump_plan(detailed=True)["resources"]["queues"] == []
+    assert source.resource_facts["queues"] == []
     with pytest.raises(ValueError, match="Unresolved CommRW queue"):
         source.verify_resources(queue_budget=QueueBudget(sq_depth=8, cq_depth=8, costs={"write": (1, 1)}))
