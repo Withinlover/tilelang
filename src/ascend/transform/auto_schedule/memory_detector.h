@@ -1198,6 +1198,111 @@ private:
       return;
     }
 
+    // Distributed communication descriptors & completion footprints.
+    if (const auto *op_node = op->op.as<OpNode>()) {
+      const std::string &op_name = op_node->name;
+      if (op_name == "tl.distributed.remote") {
+        // Remote descriptor addresses a peer rank's GM, not local GM.
+        // Visit dynamic indices/extents/peer expressions for scalar variable
+        // dependencies without recording a local buffer access.
+        if (!op->args.empty()) {
+          if (const auto *reg = op->args[0].as<CallNode>();
+              reg && reg->op.same_as(region_op) && reg->args.size() >= 2) {
+            if (const auto *load = reg->args[0].as<BufferLoadNode>()) {
+              for (const PrimExpr &index : load->indices)
+                VisitExpr(index);
+            }
+            for (size_t i = 2; i < reg->args.size(); ++i)
+              VisitExpr(reg->args[i]);
+          } else {
+            VisitExpr(op->args[0]);
+          }
+        }
+        for (size_t i = 1; i < op->args.size(); ++i)
+          VisitExpr(op->args[i]);
+        return;
+      }
+      if (op_name == "tl.distributed.v3_commit" ||
+          op_name == "tl.ascend_team_flush" ||
+          op_name == "tl.ascend_comm_commit" ||
+          op_name == "tl.distributed.v3_drain" ||
+          op_name == "tl.ascend_team_drain" ||
+          op_name == "tl.ascend_comm_drain" ||
+          op_name == "tl.distributed.mc2_commit" ||
+          op_name == "tl.distributed.mc2_wait") {
+        StmtExprVisitor::VisitExpr_(op);
+        auto visit_regions = [&](const char *key) {
+          if (auto ann = op->annotations.Get(key)) {
+            for (const PrimExpr &reg : Downcast<Array<PrimExpr>>(ann.value())) {
+              VisitExpr(reg);
+            }
+          }
+        };
+        visit_regions("tl.distributed.commit_reads");
+        visit_regions("tl.distributed.commit_writes");
+        visit_regions("tl.distributed.drain_writes");
+        visit_regions("tl.distributed.drain_reads");
+        visit_regions("tl.distributed.mc2_reads");
+        visit_regions("tl.distributed.mc2_writes");
+        return;
+      }
+      if ((op_name == "tl.distributed.v3_read" ||
+           op_name == "tl.distributed.v3_write" ||
+           op_name == "tl.ascend_team_get" || op_name == "tl.ascend_team_put" ||
+           op_name == "tl.ascend_comm_read" ||
+           op_name == "tl.ascend_comm_write") &&
+          op->args.size() >= 5) {
+        if (const auto *mode = op->args[4].as<IntImmNode>();
+            mode && mode->value == 0) {
+          // Staged (commit=False) transfers only enqueue WQE descriptors into
+          // the SQ; actual local GM reads/writes begin at commit (doorbell) and
+          // finish at drain. Still visit workspace (arg 0), scalar args, and
+          // dynamic indices/extents on arg 3.
+          for (size_t i = 0; i < op->args.size(); ++i) {
+            const PrimExpr &arg = op->args[i];
+            if (i == 3) {
+              if (const auto *reg = arg.as<CallNode>();
+                  reg && reg->op.same_as(region_op) && reg->args.size() >= 2) {
+                if (const auto *load = reg->args[0].as<BufferLoadNode>()) {
+                  for (const PrimExpr &index : load->indices)
+                    VisitExpr(index);
+                }
+                for (size_t j = 2; j < reg->args.size(); ++j)
+                  VisitExpr(reg->args[j]);
+                continue;
+              }
+            }
+            VisitExpr(arg);
+          }
+          return;
+        }
+      }
+      if (op_name == "tl.distributed.mc2_all_gather" ||
+          op_name == "tl.distributed.mc2_all_reduce" ||
+          op_name == "tl.distributed.mc2_reduce_scatter" ||
+          op_name == "tl.distributed.mc2_all_to_all" ||
+          op_name == "tl.distributed.mc2_all_to_all_varlen" ||
+          op_name == "tl.distributed.mc2_all_to_all_v_write") {
+        // MC2 preparation only binds handles; actual GM reads/writes occur at
+        // mc2_commit and mc2_wait (recorded via annotations above). Still visit
+        // scalar index/extent arguments for variable dependencies.
+        for (const PrimExpr &arg : op->args) {
+          if (const auto *reg = arg.as<CallNode>();
+              reg && reg->op.same_as(region_op) && reg->args.size() >= 2) {
+            if (const auto *load = reg->args[0].as<BufferLoadNode>()) {
+              for (const PrimExpr &index : load->indices)
+                VisitExpr(index);
+            }
+            for (size_t i = 2; i < reg->args.size(); ++i)
+              VisitExpr(reg->args[i]);
+          } else {
+            VisitExpr(arg);
+          }
+        }
+        return;
+      }
+    }
+
     // Check for tl.region call
     if (op->op.same_as(region_op)) {
       // Handle tl.region call for memory access analysis
