@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from tvm import IRModule, s_tir, tirx
 from tvm.target import Target
 
@@ -16,7 +18,18 @@ from tilelang.backend.pass_pipeline.pipeline_utils import (
 
 from . import transform as ascend_transform
 from .target import target_is_pto
-from .transform.distributed import add_launch_record, has_distributed_calls, prepare_distributed, preserves_order
+from .transform.distributed import (
+    AUTO_SYNC,
+    add_launch_record,
+    has_any_sync_op,
+    has_buffer_alias_map,
+    has_manual_sync_or_core_blocks,
+    has_progress_handoff,
+    lower_distributed_regions,
+    mark_distributed,
+    preserves_order,
+    strip_progress_handoffs,
+)
 
 _MERGE_UB_ALIGNMENT = 32
 
@@ -59,14 +72,12 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
         mod = tilelang.transform.LetInline()(mod)
     mod = tilelang.transform.AddWrapperForSingleBufStore()(mod)
     mod = tilelang.transform.LegalizeNegativeIndex()(mod)
-    mod = prepare_distributed(mod)
+    mod = mark_distributed(mod)
     # Preserve CommRW ordering and MC2 task dependencies. Unrelated local
     # PrimFuncs in the same module can still use automatic scheduling.
     has_ordered = any(preserves_order(func) for func in mod.functions.values() if isinstance(func, tirx.PrimFunc))
     if has_ordered and target_is_pto(target):
         raise ValueError("Ascend distributed kernels only support the AscendC pass pipeline")
-    if has_ordered:
-        mod = ascend_transform.AscendExpandTeamOps()(mod)
     if should_enable_race_check(pass_ctx=pass_ctx):
         mod = tilelang.transform.VerifyParallelLoop()(mod)
     mod = tilelang.transform.InjectAssumes()(mod)
@@ -119,27 +130,78 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     # asc_fill_l1. Must run before AutoSchedule.
     mod = ascend_transform.AscendInsertOOBPadding()(mod)
 
+    auto_sync_names: set[str] = set()
     if auto_schedule_enabled:
-        sched = tirx.transform.Filter(lambda f: not preserves_order(f))(mod) if has_ordered else mod
-        sched = ascend_transform.NormalizeControlFlowForSchedule()(sched)
-        sched = ascend_transform.NormalizeConflictHints()(sched)
-        sched = ascend_transform.MaterializeScheduleUnits()(sched)
-        sched = ascend_transform.AssignCore()(sched)
-        sched = ascend_transform.AnnotateMultiBufferEligible()(sched)
-        sched = ascend_transform.EstimateLatency()(sched)
-        sched = ascend_transform.AutoSchedule()(sched)
-        sched = ascend_transform.PrepareMultiBuffer()(sched)
-        sched = ascend_transform.ResolveCore()(sched)
-        sched = ascend_transform.InsertSync()(sched)
-        sched = ascend_transform.MaterializeMultiBuffer()(sched)
-        sched = ascend_transform.LowerScheduledTIR()(sched)
-        sched = ascend_transform.RestoreWhileLoops()(sched)
+        sched_names: set[str] = set()
+        for gvar, func in mod.functions.items():
+            if not isinstance(func, tirx.PrimFunc):
+                continue
+            if preserves_order(func):
+                # Distributed kernels without explicit manual sync flags or
+                # CUBE/VECTOR blocks share the unified scheduling pipeline;
+                # AutoSchedule preserves statement order on tl.distributed.preserve_order.
+                if not has_manual_sync_or_core_blocks(func):
+                    sched_names.add(gvar.name_hint)
+                    auto_sync_names.add(gvar.name_hint)
+            else:
+                sched_names.add(gvar.name_hint)
 
-        if has_ordered:
-            mod.update(sched)
-        else:
-            mod = sched
+        if sched_names:
+            sched_all = len(sched_names) == len(mod.functions)
+            sched = mod if sched_all else IRModule({gv: f for gv, f in mod.functions.items() if gv.name_hint in sched_names})
+            # Snapshot distributed kernels before stripping handoffs so a kernel
+            # whose synchronization is entirely removed can be restored below.
+            manual_snapshot = {
+                gv.name_hint: f
+                for gv, f in sched.functions.items()
+                if isinstance(f, tirx.PrimFunc) and gv.name_hint in auto_sync_names
+            }
+            if auto_sync_names:
+                sched = strip_progress_handoffs(sched)
+            sched = ascend_transform.NormalizeControlFlowForSchedule()(sched)
+            sched = ascend_transform.NormalizeConflictHints()(sched)
+            sched = ascend_transform.MaterializeScheduleUnits()(sched)
+            sched = ascend_transform.AssignCore()(sched)
+            sched = ascend_transform.AnnotateMultiBufferEligible()(sched)
+            sched = ascend_transform.EstimateLatency()(sched)
+            sched = ascend_transform.AutoSchedule()(sched)
+            sched = ascend_transform.PrepareMultiBuffer()(sched)
+            sched = ascend_transform.ResolveCore()(sched)
+            sched = ascend_transform.InsertSync()(sched)
+            sched = ascend_transform.MaterializeMultiBuffer()(sched)
+            sched = ascend_transform.LowerScheduledTIR()(sched)
+            sched = ascend_transform.RestoreWhileLoops()(sched)
 
+            if manual_snapshot:
+                # Safety net: restore the manual form if progress handoffs were
+                # stripped and InsertSync emitted zero synchronization ops
+                # (e.g. a trailing window-scope poll with no local consumer).
+                reverted = {
+                    gv.name_hint
+                    for gv, func in sched.functions.items()
+                    if isinstance(func, tirx.PrimFunc)
+                    and gv.name_hint in manual_snapshot
+                    and has_progress_handoff(manual_snapshot[gv.name_hint])
+                    and not has_any_sync_op(func)
+                }
+                for name in sorted(reverted):
+                    gvar = next(gv for gv in sched.functions if gv.name_hint == name)
+                    sched.update({gvar: manual_snapshot[name]})
+                    auto_sync_names.discard(name)
+                    logging.getLogger(__name__).warning(
+                        "InsertSync: kernel %s lost all synchronization under "
+                        "automatic distributed sync; falling back to its manual form",
+                        name,
+                    )
+
+            if sched_all:
+                mod = sched
+            else:
+                mod.update(sched)
+
+    if has_ordered:
+        mod = lower_distributed_regions(mod)
+        mod = ascend_transform.AscendExpandTeamOps()(mod)
     mod = tilelang.transform.Simplify()(mod)
 
     mod = ascend_transform.NormalizeBufferVersion()(mod)
@@ -208,11 +270,18 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.SplitHostDevice()(mod)
     mod = tilelang.transform.AnnotateReadOnlyParams()(mod)
 
-    if not auto_schedule_enabled:
-        mod = ascend_transform.InferBufferAliases()(mod)
-    elif has_ordered:
-        manual = tirx.transform.Filter(has_distributed_calls)(mod)
-        mod.update(ascend_transform.InferBufferAliases()(manual))
+    if auto_sync_names:
+        auto_sync_device_names = auto_sync_names | {f"{name}_kernel" for name in auto_sync_names}
+        updated = {}
+        for gv, func in mod.functions.items():
+            if isinstance(func, tirx.PrimFunc) and gv.name_hint in auto_sync_device_names:
+                updated[gv] = func.with_attr(AUTO_SYNC, 1)
+        if updated:
+            mod.update(IRModule(updated))
+
+    manual_funcs = IRModule({gv: f for gv, f in mod.functions.items() if isinstance(f, tirx.PrimFunc) and not has_buffer_alias_map(f)})
+    if len(manual_funcs.functions) > 0:
+        mod.update(ascend_transform.InferBufferAliases()(manual_funcs))
     mod = ascend_transform.MergeUBAllocations(
         align_bytes=_MERGE_UB_ALIGNMENT,
         disable_reuse=disable_reuse,
