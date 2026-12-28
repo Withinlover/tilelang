@@ -1,10 +1,8 @@
-import inspect
-
 import pytest
 
 import tilelang
 from tilelang.ascend import language as T
-from tilelang.ascend.distributed.codegen import QueueBudget, export_source
+from tilelang.ascend.distributed.codegen import export_source
 
 
 @T.prim_func
@@ -46,38 +44,6 @@ def test_commrw():
     assert [line.rsplit(", ", 1)[-1] for line in transfers] == ["0);", "2);", "1);"]
     drains = [line for line in dist_source.source.splitlines() if ".Drain(" in line]
     assert len(drains) == 2 and ", 0)" in drains[0] and ", 1)" in drains[1]
-
-
-def test_plan_summary():
-    source = export_source(exchange)
-    assert not inspect.signature(source.dump_plan).parameters
-    summary = source.dump_plan()
-    assert summary == dict(
-        protocols=("ub_ctp",),
-        blocks=1,
-        mixed=False,
-        operations=("write", "write", "commit", "drain", "read", "drain"),
-        lanes=1,
-        comm_workspace_bytes=512,
-        waits=("drain", "drain"),
-        explicit_commits=1,
-    )
-
-
-def test_commrw_sites():
-    sites = export_source(exchange).aiv_sites
-    first, last, commit, drain, read, done = sites
-    assert [s["id"] for s in sites] == list(range(6))
-    assert first["local"]["buffer"] == "X" and first["remote"]["buffer"] == "Y"
-    assert last["remote"]["byte_offset"] == 512 and last["local"]["nbytes"] == 512
-    assert first["lane"] == 0 and first["peer"] == commit["peer"] == drain["peer"]
-    assert first["workspace"] == done["workspace"]
-    assert first["mode"] == "staged" and last["mode"] == "tail"
-    assert first["commit_id"] == last["commit_id"] == commit["id"]
-    assert first["drain_id"] == last["drain_id"] == drain["id"] and not drain["reads"]
-    assert read["mode"] == "immediate" and read["commit_id"] is None
-    assert read["drain_id"] == done["id"] and done["reads"]
-    assert read["local"]["buffer"] == "Z" and read["local"]["access"] == "write"
 
 
 def test_read_result_bypasses_scalar_dcache():
@@ -127,16 +93,6 @@ def test_hybrid():
     assert dist_source.protocols == ("ub_mem", "ub_ctp")
     assert dist_source.signal_params == (dist_source.device_params.index("Flag"),)
     assert ".WriteNotify(" in dist_source.source and "tl_commrw::wait_flag(" in dist_source.source
-    pull, write, drain, wait = dist_source.aiv_sites
-    assert pull["protocol"] == "ub_mem" and pull["remote"]["buffer"] == "X"
-    assert pull["local"]["scope"].startswith("shared") and pull["local"]["nbytes"] == 1024
-    assert write["kind"] == "write_notify" and write["drain_id"] == drain["id"]
-    assert write["signal"]["buffer"] == wait["signal"]["buffer"] == "Flag"
-    assert write["epoch"] == wait["epoch"] == 7
-    graph = dist_source.verify_communication()
-    assert sum(e["kind"] == "local_data" for e in graph["edges"]) == 4
-    # Workspace reuses the dead pull buffer in the merged UB allocation.
-    assert dist_source.resource_facts["ub"]["allocated_bytes"] == 1024
 
 
 def test_window_wait_only():
@@ -147,12 +103,8 @@ def test_window_wait_only():
 
     a = export_source(wait_only)
     assert a.plan == ("wait_until",)
-    assert a.verify_resources()["queues"] == []
     assert a.protocols == ("ub_ctp",)
     assert a.window_params == a.signal_params == (0,)
-    assert a.dependencies["unverified"]
-    with pytest.raises(ValueError, match="external signal"):
-        a.verify_communication()
     assert a.source.index("tl_commrw::wait_flag(") < a.source.index("asc_sync_data_barrier(DSB_DDR)") < a.source.index("PIPE_S, PIPE_MTE2")
 
 
@@ -171,10 +123,6 @@ def batch(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: T.T
 def test_mixed_commit():
     a = export_source(batch, backend="aiv_comm")
     assert a.plan == ("write", "read", "commit", "drain")
-    with pytest.raises(ValueError, match="Missing queue costs for read"):
-        a.verify_resources(queue_budget=QueueBudget(sq_depth=8, cq_depth=8, costs={"write": (2, 1)}))
-    limits = QueueBudget(sq_depth=5, cq_depth=1, costs={"write": (2, 1), "read": (3, 1)})
-    assert a.verify_resources(queue_budget=limits)["queues"][0]["sq_required"] == 5
     assert next(line for line in a.source.splitlines() if ".Read(" in line).endswith(", 2);")
     assert ", 1)" in next(line for line in a.source.splitlines() if ".Drain(" in line)
 
@@ -197,9 +145,6 @@ def test_drain_read_handoff_is_channel_local():
     assert a.plan == ("read", "commit", "write", "commit", "drain", "drain")
     drains = [line for line in a.source.splitlines() if ".Drain(" in line]
     assert len(drains) == 2 and drains[0].endswith(", 0);") and drains[1].endswith(", 1);")
-    sites = a.aiv_sites
-    assert sites[0]["drain_id"] == 5 and sites[2]["drain_id"] == 4
-    assert sites[0]["workspace"] != sites[2]["workspace"]
 
 
 def test_drain_does_not_commit_staged_transfers():
@@ -324,6 +269,7 @@ def test_strided_copy_before_drain(column):
         assert export_source(kernel).plan == ("read", "drain")
 
 
+@pytest.mark.filterwarnings("error:Cannot rule out an overlap")
 def test_unresolved_access_before_drain():
     @T.prim_func
     def kernel(x: T.Tensor((32,), "int32"), y: T.Tensor((32,), "int32")):
@@ -333,13 +279,10 @@ def test_unresolved_access_before_drain():
             x[0] = y[rank * 16]
             T.drain(ch)
 
-    with pytest.warns(UserWarning, match="Cannot rule out an overlap.*y before T.drain"):
-        source = export_source(kernel)
-    assert source.plan == ("read", "drain")
-    assert source.aiv_sites[0]["unresolved_accesses"]
+    assert export_source(kernel).plan == ("read", "drain")
 
 
-def test_plan_accounts_for_explicit_unrolling():
+def test_unrolled_batch_completion():
     @T.prim_func
     def kernel(x: T.Tensor((32,), "int32"), y: T.Tensor((32,), "int32")):
         with T.Kernel(1, mesh=(2,)) as (rank, bx):
@@ -351,10 +294,10 @@ def test_plan_accounts_for_explicit_unrolling():
 
     source = export_source(kernel)
     assert source.plan == ("read", "commit", "drain") * 2
-    first, _, _, second, _, _ = source.aiv_sites
-    assert first["commit_id"] == 1 and first["drain_id"] == 2
-    assert second["commit_id"] == 4 and second["drain_id"] == 5
-    assert second["local"]["byte_offset"] == 64
+    reads = [line.strip() for line in source.source.splitlines() if ".Read(" in line]
+    drains = [line.strip() for line in source.source.splitlines() if ".Drain(" in line]
+    assert len(reads) == 2 and all(line.endswith(", 2);") for line in reads)
+    assert len(drains) == 2 and all(line.endswith(", 1);") for line in drains)
 
 
 def test_retired_v3_forms():
@@ -411,16 +354,6 @@ def test_multi_peer():
     a = export_source(all_peers, backend="aiv_comm")
     assert a.plan.count("drain") == 3
     assert ".ReadSignal(" in a.source
-    sites = a.aiv_sites
-    assert sites[2]["kind"] == "write_value" and sites[2]["value"] == 17
-    assert sites[-1]["kind"] == "atomic_load" and sites[-1]["signal"]["buffer"] == "F"
-    assert sites[0]["loops"][0]["extent"] == 3
-    graph = a.verify_communication()
-    assert sum(e["kind"] == "publish" for e in graph["edges"]) == 12
-    budget = QueueBudget(sq_depth=8, cq_depth=3, costs={"write": (2, 1), "write_value": (3, 1)})
-    queues = a.verify_resources(queue_budget=budget)["queues"]
-    assert len(queues) == 12
-    assert all(q["requests"] == 3 and q["peak_requests"] == 1 and q["sq_required"] == 8 for q in queues)
 
 
 def test_default_workspace():
@@ -519,8 +452,6 @@ def test_partial_commrw_blocks():
 
     a = export_source(partial, backend="aiv_comm")
     assert (a.blocks, a.lanes, a.plan) == (32, 8, ("read", "commit", "drain"))
-    site = a.aiv_sites[0]
-    assert site["guards"] and isinstance(site["lane"], str)
 
 
 def test_one_guarded_issuer_among_many_blocks():

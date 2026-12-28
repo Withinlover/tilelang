@@ -18,6 +18,7 @@
 
 #include "../../../3rdparty/tvm/src/tirx/transform/ir_utils.h"
 #include "ascend/op/builtin.h"
+#include "op/builtin.h"
 
 namespace tvm {
 namespace tl {
@@ -26,9 +27,6 @@ using namespace tirx;
 using namespace ffi;
 
 namespace {
-
-using VarSet = std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual>;
-constexpr const char *kPeerWrites = "tl.comm.peer_writes";
 
 /*!
  * \brief Check whether a Var points to a global-memory buffer.
@@ -45,38 +43,59 @@ bool IsGlobalBufferVar(const Var &var) {
  *  - BufferStore to a global buffer
  *  - MTE copy ops (ascend_copy_ubuf_to_gm / ascend_copy_matrix_cc_to_gm)
  *    whose destination is a global buffer.
+ *  - Writable mesh regions, including remote targets and signal slots.
  */
-VarSet CollectGlobalWriteBufferVars(const PrimFunc &f) {
-  VarSet write_vars;
-  // The mesh analysis records storage identities for the entire function,
-  // including remote destinations that are locally read-only. This also
-  // protects views and loads before a wait.
-  const auto peer_writes = f->GetAttr<Array<Var>>(kPeerWrites);
-  if (peer_writes) {
-    for (const Var &var : peer_writes.value())
-      write_vars.insert(var);
-  }
+std::unordered_set<const VarNode *>
+CollectGlobalWriteBufferVars(const PrimFunc &f) {
+  std::unordered_set<const VarNode *> write_vars;
 
-  bool unknown_writes = false;
+  // Before device splitting, all ranks share the same region descriptors.
+  // Match by backing storage so views and preloads get the same decision.
+  const bool mesh =
+      f->attrs.defined() && f->attrs->dict.count("tl.distributed.mesh_shape");
+  std::unordered_set<const VarNode *> parameters;
+  if (mesh) {
+    for (const auto &entry : f->buffer_map)
+      parameters.insert(entry.second->data.get());
+  }
+  bool opaque =
+      !mesh || f->attrs->dict.count(tl::attr::kNonRestrictParams) ||
+      !f->GetAttr<Integer>(tirx::attr::kNoAlias).value_or(Integer(1))->value;
+  bool commrw = false;
+  bool external_writes = false;
   PostOrderVisit(f->body, [&](const ObjectRef &n) {
+    if (const auto *bind = n.as<BindNode>())
+      opaque |= bind->var.dtype().is_handle();
     if (const auto *store = n.as<BufferStoreNode>()) {
       if (IsGlobalBufferVar(store->buffer->data)) {
-        write_vars.insert(store->buffer->data);
+        write_vars.insert(store->buffer->data.get());
       }
     }
     if (const auto *call = n.as<CallNode>()) {
-      // Device-local and MC2 waits do not identify the published payload.
-      // For V3, absence of the annotation means coverage was not proved.
+      // A waiter need not name the payload. An external writer can change
+      // even a read-only parameter, including views of the same allocation.
       if (const auto *op = call->op.as<OpNode>()) {
-        unknown_writes |=
+        external_writes |=
+            call->op.same_as(ascend_comm_wait_flag_impl()) ||
             call->op.same_as(ascend_ubmem_wait_until_local_impl()) ||
-            op->name == "tl.distributed.mc2_wait" ||
-            (!peer_writes &&
-             (call->op.same_as(ascend_comm_read_impl()) ||
-              call->op.same_as(ascend_comm_wait_flag_impl()) ||
-              call->op.same_as(ascend_comm_write_impl()) ||
-              call->op.same_as(ascend_comm_write_value_impl()) ||
-              call->op.same_as(ascend_comm_write_with_notify_impl())));
+            op->name == "tl.distributed.mc2_wait";
+        commrw |= call->op.same_as(ascend_comm_read_impl()) ||
+                  call->op.same_as(ascend_comm_write_impl()) ||
+                  call->op.same_as(ascend_comm_write_value_impl()) ||
+                  call->op.same_as(ascend_comm_write_with_notify_impl());
+        if (mesh && op->name == "tl.distributed.region") {
+          const auto *data = call->args[0].as<VarNode>();
+          const auto *mask = call->args[3].as<IntImmNode>();
+          if (!parameters.count(data) || !mask)
+            opaque = true;
+          else if (mask->value & 2)
+            write_vars.insert(data);
+        }
+        if (mesh)
+          opaque |= call->op.same_as(builtin::call_extern()) ||
+                    op->name == "tl.ascend_control_store" ||
+                    op->name.find("tl.atomic_") == 0 ||
+                    op->name.find("tl.distributed.mc2_") == 0;
       }
       if (!call->op.same_as(ascend_copy_ubuf_to_gm()) &&
           !call->op.same_as(ascend_copy_matrix_cc_to_gm())) {
@@ -95,16 +114,16 @@ VarSet CollectGlobalWriteBufferVars(const PrimFunc &f) {
       if (!data_var)
         return;
       if (IsGlobalBufferVar(GetRef<Var>(data_var))) {
-        write_vars.insert(GetRef<Var>(data_var));
+        write_vars.insert(data_var);
       }
     }
   });
 
-  if (unknown_writes) {
+  if (external_writes || (commrw && opaque)) {
     PostOrderVisit(f->body, [&](const ObjectRef &n) {
       if (const auto *load = n.as<BufferLoadNode>()) {
         if (IsGlobalBufferVar(load->buffer->data))
-          write_vars.insert(load->buffer->data);
+          write_vars.insert(load->buffer->data.get());
       }
     });
   }
@@ -115,13 +134,12 @@ VarSet CollectGlobalWriteBufferVars(const PrimFunc &f) {
 
 class ScalarDcacheBypassRewriter : public StmtExprMutator {
 public:
-  explicit ScalarDcacheBypassRewriter(VarSet bypass_vars)
+  explicit ScalarDcacheBypassRewriter(
+      std::unordered_set<const VarNode *> bypass_vars)
       : bypass_vars_(std::move(bypass_vars)) {}
 
   static PrimFunc Rewrite(PrimFunc f) {
     auto write_vars = CollectGlobalWriteBufferVars(f);
-    if (f->GetAttr<Array<Var>>(kPeerWrites))
-      f = tvm::WithoutAttr(std::move(f), kPeerWrites);
     if (write_vars.empty()) {
       // No global buffers have writes → nothing to do.
       return f;
@@ -132,7 +150,7 @@ public:
   }
 
 private:
-  VarSet bypass_vars_;
+  std::unordered_set<const VarNode *> bypass_vars_;
   bool inside_vf_{false};
 
   bool ShouldBypass(const Buffer &buffer) const {
@@ -140,7 +158,7 @@ private:
       return false;
     if (!IsGlobalBufferVar(buffer->data))
       return false;
-    return bypass_vars_.count(buffer->data) > 0;
+    return bypass_vars_.count(buffer->data.get()) > 0;
   }
 
   PrimExpr MakeAddressOf(PrimExpr load) const {

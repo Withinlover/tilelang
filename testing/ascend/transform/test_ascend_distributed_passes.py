@@ -5,7 +5,6 @@ import pytest
 import tilelang.ascend.language as T
 from tilelang import tvm
 from tilelang.ascend import transform as ascend_transform
-from tilelang.ascend.transform import communication_plan
 from tilelang.ascend.transform.distributed import prepare_distributed
 from tilelang.backend.module import create_backend_context
 from tilelang.engine.lower import _prepare_device_codegen_mod, lower_to_host_device_ir
@@ -54,33 +53,6 @@ def test_preserve_transfer_regions_and_order(auto):
     assert sorted((int(r.args[1]), int(r.args[2])) for r in regions) == [(8, 8), (24, 8)]
 
 
-@pytest.mark.parametrize("defect", ["tail", "handoff"])
-def test_export_rejects_incorrect_completion_mode(defect):
-    @T.prim_func
-    def fetch(x: T.Tensor((16,), "float32"), y: T.Tensor((16,), "float32")):
-        with T.Kernel(1, mesh=(2,)) as (rank, bx):
-            ch = T.channel(1 - rank, protocol="ub_ctp")
-            T.read(ch, T.remote(x[:], peer=1 - rank), y[:], commit=False)
-            T.commit(ch)
-            T.drain(ch)
-
-    device = _lower(fetch)["fetch_kernel"]
-    read, commit, drain = [call for call in _calls(device.body) if call.op.name.startswith(COMM)]
-
-    def rewrite(call):
-        if call.same_as(read) or call.same_as(drain):
-            args = list(call.args)
-            if call.same_as(read):
-                args[4] = tirx.const(0 if defect == "tail" else 2, "int32")
-            elif defect == "handoff":
-                args[3] = tirx.const(0, "int32")
-            return tirx.Call(call.dtype, call.op, args)
-
-    body = tirx.stmt_functor.ir_transform(device.body, None, rewrite, ["tirx.Call"])
-    with pytest.raises(ValueError, match="AIV export changed communication site"):
-        communication_plan.describe_sites(body, [read, commit, drain], {read: commit}, {read: drain}, {}, tvm.arith.Analyzer())
-
-
 def test_plain_sibling_still_uses_same_automatic_pipeline():
     @T.prim_func
     def local_copy(X: T.Tensor((64,), "float32"), Y: T.Tensor((64,), "float32")):
@@ -100,49 +72,6 @@ def test_plain_sibling_still_uses_same_automatic_pipeline():
     pair = _lower(tvm.IRModule({"local_copy": local_copy, "publish": publish}))
     ir.assert_structural_equal(alone, pair["local_copy_kernel"], map_free_vars=True)
     assert any(c.op.name == COMM + "write_value_impl" for c in _calls(pair["publish_kernel"].body))
-
-
-@pytest.mark.parametrize(
-    "stage, defect",
-    [("expanded", "lost"), ("expanded", "duplicate"), ("scheduled", "guard"), ("lowered", "epoch"), ("lowered", "order")],
-)
-def test_stage_check_rejects_changed_communication(stage, defect):
-    @T.prim_func
-    def poll(flag: T.Tensor((8,), "uint64")):
-        with T.Kernel(2, mesh=(2,)) as (rank, bx):
-            if bx == 0:
-                T.wait_until(flag[0], 1, cond="eq", scope="window")
-                T.wait_until(flag[1], 2, cond="eq", scope="window")
-
-    prepared = prepare_distributed(tvm.IRModule({"poll": poll}))
-    expanded = ascend_transform.AscendExpandTeamOps()(prepared)
-    before = communication_plan.snapshot(prepared if stage == "expanded" else expanded)
-    after = ascend_transform.AscendLowerComm()(expanded) if stage == "lowered" else expanded
-    communication_plan.check_stage(before, after, stage)
-    func = after["poll"]
-    waits = [call for call in _calls(func.body) if call.op.name.startswith(COMM + "wait_flag")]
-
-    def corrupt(stmt):
-        if isinstance(stmt, tirx.IfThenElse) and defect == "guard":
-            return tirx.IfThenElse(tirx.Not(stmt.condition), stmt.then_case, stmt.else_case)
-        if not isinstance(stmt, tirx.Evaluate) or not isinstance(stmt.value, tirx.Call):
-            return None
-        call = stmt.value
-        if defect == "order" and any(call.same_as(w) for w in waits):
-            return tirx.Evaluate(waits[1] if call.same_as(waits[0]) else waits[0])
-        if not call.same_as(waits[0]):
-            return None
-        if defect == "lost":
-            return tirx.Evaluate(0)
-        if defect == "duplicate":
-            return tirx.SeqStmt([stmt, stmt])
-        if defect == "epoch":
-            flag, epoch, ctx = call.args
-            return tirx.Evaluate(tirx.Call(call.dtype, call.op, [flag, epoch + 1, ctx]))
-
-    changed = tirx.stmt_functor.ir_transform(func.body, None, corrupt, ["tirx.Evaluate", "tirx.IfThenElse"])
-    with pytest.raises(ValueError, match=f"{stage} changed communication site"):
-        communication_plan.check_stage(before, tvm.IRModule({"poll": func.with_body(changed)}), stage)
 
 
 def test_transfer_lowering_stages():
@@ -197,6 +126,39 @@ def test_transfer_lowering_stages():
         assert (int(remote.args[3]), int(local.args[3])) == masks
     assert int(value.args[3]) == 11
     assert int(notify.args[4].args[0].args[1]) == 1 and int(notify.args[5]) == 12
+
+
+def test_guarded_wait_order():
+    @T.prim_func
+    def poll(flag: T.Tensor((8,), "uint64")):
+        with T.Kernel(2, mesh=(2,)) as (rank, bx):
+            if bx == 0:
+                T.wait_until(flag[0], 1, cond="eq", scope="window")
+                T.wait_until(flag[1], 2, cond="eq", scope="window")
+
+    prepared = prepare_distributed(tvm.IRModule({"poll": poll}))
+    expanded = ascend_transform.AscendExpandTeamOps()(prepared)
+    lowered = ascend_transform.AscendLowerComm()(expanded)
+
+    def get_guard(func):
+        guards = []
+
+        def collect_guard(node):
+            if isinstance(node, tirx.IfThenElse):
+                guards.append(node)
+
+        tirx.stmt_functor.post_order_visit(func.body, collect_guard)
+        (guard,) = guards
+        return guard
+
+    analyzer = tvm.arith.Analyzer()
+    original = get_guard(prepared["poll"])
+    for mod, name in ((expanded, COMM + "wait_flag"), (lowered, COMM + "wait_flag_impl")):
+        guard = get_guard(mod["poll"])
+        ir.assert_structural_equal(guard.condition, original.condition)
+        waits = [call for call in _calls(guard.then_case) if call.op.name == name]
+        assert [int(analyzer.simplify(call.args[0].args[1])) for call in waits] == [0, 1]
+        assert [int(call.args[1]) for call in waits] == [1, 2]
 
 
 def test_wait_lowering_stages():

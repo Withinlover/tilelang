@@ -33,7 +33,7 @@ def exchange(mode):
             p = 1 - rank
             ch = T.channel(p, protocol="ub_ctp")
             epoch = T.atomic_load(Flag[1], "relaxed", scope="window") if mode == "dynamic" else 1
-            if mode in ("notify", "dynamic", "may_alias"):
+            if mode in ("notify", "dynamic", "may_alias", "next_epoch"):
                 T.write(ch, X[:], T.remote(Y[:], peer=p), notify=(T.remote(Flag[0], peer=p), epoch))
             else:
                 T.write(ch, X[:], T.remote(Y[:], peer=p))
@@ -41,7 +41,9 @@ def exchange(mode):
             if mode == "value":
                 T.write(ch, 1, T.remote(Flag[0], peer=p))
                 T.drain(ch)
-            T.wait_until(Flag[0], epoch, cond="eq", scope="window")
+            if mode != "may_alias":
+                # A different epoch may be published outside this launch.
+                T.wait_until(Flag[0], 2 if mode == "next_epoch" else epoch, cond="eq", scope="window")
             Out[0] = Y[3] + Weight[0]
 
     return kernel
@@ -54,14 +56,11 @@ def test_read_destination_and_aliased_preload():
     assert source.count("tl::write_gm_bypass_dcache(") == 2
 
 
-@pytest.mark.parametrize("mode", ["notify", "value", "external", "dynamic", "may_alias"])
-def test_signal_publication(mode):
+@pytest.mark.parametrize("mode", ["notify", "value", "external", "dynamic", "may_alias", "next_epoch"])
+def test_wait_or_alias_keeps_conservative_bypass(mode):
     source = export_source(exchange(mode)).source
     assert "tl::read_gm_bypass_dcache(((__gm__ int32_t*)Y + 3)" in source
-    if mode in ("notify", "value"):
-        assert "Weight[0]" in source
-    else:
-        assert "tl::read_gm_bypass_dcache(((__gm__ int32_t*)Weight + 0)" in source
+    assert "tl::read_gm_bypass_dcache(((__gm__ int32_t*)Weight + 0)" in source
 
 
 def test_indirect_store_after_read():
@@ -95,34 +94,3 @@ def test_remote_write_without_wait_protects_preloads():
     assert "tl::read_gm_bypass_dcache(((__gm__ uint64_t*)Flag + 1)" in source
     assert "tl::read_gm_bypass_dcache(((__gm__ int32_t*)Y + 0)" in source
     assert "X[0]" in source
-
-
-@pytest.mark.parametrize("duplicate", [False, True])
-def test_rank_and_lane_specific_publishers(duplicate):
-    @T.prim_func
-    def send(
-        X: T.Tensor((2, 8), "int32"),
-        Y: T.Tensor((2, 8), "int32"),
-        Flag: T.Tensor((2, 8), "uint64"),
-        Weight: T.Tensor((2,), "int32"),
-        Out: T.Tensor((2,), "int32"),
-    ):
-        with T.Kernel(2, mesh=(2,)) as (rank, bx):
-            if rank == 0:
-                ch = T.channel(1, protocol="ub_ctp", lane=bx)
-                T.write(ch, X[bx, :], T.remote(Y[bx, :], peer=1), notify=(T.remote(Flag[bx, 0], peer=1), bx + 1))
-                T.drain(ch)
-                if duplicate:
-                    T.write(ch, bx + 1, T.remote(Flag[bx, 0], peer=1))
-                    T.drain(ch)
-            else:
-                T.wait_until(Flag[bx, 0], bx + 1, cond="eq", scope="window")
-                Out[bx] = Y[bx, 0] + Weight[bx]
-
-    result = export_source(send)
-    assert result.source.count("tl::read_gm_bypass_dcache(") == (2 if duplicate else 1)
-    if duplicate:
-        with pytest.raises(ValueError, match="Ambiguous publishers"):
-            result.verify_communication()
-    else:
-        assert sum(e["kind"] == "consume" for e in result.verify_communication()["edges"]) == 2

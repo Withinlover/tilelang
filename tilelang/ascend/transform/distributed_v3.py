@@ -1,10 +1,7 @@
 """Check CommRW completion domains in straight-line TIR before device export."""
 
-import warnings
-
 from tvm import DataType, arith, ir, tirx
 
-from .communication_plan import describe_sites
 from .distributed import _name
 
 _DATA = {"v3_read", "v3_write", "v3_write_notify", "v3_write_value"}
@@ -80,9 +77,9 @@ def _local_region(op):
     return base, offset * width, count * width
 
 
-def _check_local_access(stmt, outstanding, analyzer, unresolved):
+def _check_local_access(stmt, outstanding, analyzer):
     """Check byte ranges on the split kernel, including scalar DCache bypass and MTE copies."""
-    live = [(*_local_region(op), op) for op in outstanding if _name(op) != "v3_write_value"]
+    live = [(*_local_region(op), _name(op)) for op in outstanding if _name(op) != "v3_write_value"]
     if not live:
         return
 
@@ -91,8 +88,7 @@ def _check_local_access(stmt, outstanding, analyzer, unresolved):
         return int(value) if isinstance(value, tirx.IntImm) else value
 
     def check(base, start, size, writes, rows=None, stride=None):
-        for data, offset, length, op in live:
-            kind = _name(op)
+        for data, offset, length, kind in live:
             # A put can share its immutable source with other readers.
             if not data.same_as(base) or (not writes and kind != "v3_read"):
                 continue
@@ -107,14 +103,11 @@ def _check_local_access(stmt, outstanding, analyzer, unresolved):
             overlap = tirx.all(first < end, first + size > offset)
             if rows is not None:
                 overlap = tirx.all(overlap, row < rows, size > 0)
-            if analyzer.can_prove(tirx.Not(overlap)):
-                continue
-            action = "write" if writes else "read"
-            message = f"Local {action} of {base.name} before T.drain for CommRW {kind[3:]} on bytes [{position(offset)}, {position(end)})"
             if analyzer.can_prove(overlap):
-                raise ValueError(message)
-            unresolved.setdefault(op, []).append(message)
-            warnings.warn(f"Cannot rule out an overlap: {message}", stacklevel=2)
+                action = "write" if writes else "read"
+                raise ValueError(
+                    f"Local {action} of {base.name} before T.drain for CommRW {kind[3:]} on bytes [{position(offset)}, {position(end)})"
+                )
 
     def access(node, writes, rows=None, size=None, stride=None):
         buf = node.buffer
@@ -147,10 +140,10 @@ def _check_local_access(stmt, outstanding, analyzer, unresolved):
     tirx.stmt_functor.pre_order_visit(stmt, visit)
 
 
-def prepare_aiv_comm(kernel, *, sites=None):
+def prepare_aiv_comm(kernel):
     required, verified, tails = set(), set(), set()
     write_only_drains = set()
-    calls, commits, drains, unresolved = [], {}, {}, {}
+    operations = []
     analyzer = arith.Analyzer()
     protocols = set()
 
@@ -174,7 +167,7 @@ def prepare_aiv_comm(kernel, *, sites=None):
                     if ir.structural_equal(item.args[0], op.args[0]) and not same_domain(item, op):
                         raise ValueError("Drain the channel before reusing its workspace for different peers or lanes")
             if (submitted or pending) and isinstance(stmt, (tirx.Evaluate, tirx.Bind, tirx.BufferStore)):
-                _check_local_access(stmt, submitted + pending, analyzer, unresolved)
+                _check_local_access(stmt, submitted + pending, analyzer)
             if name in {"v3_read", "v3_write"} and int(op.args[_MODE]) == 0:
                 pending.append(op)
                 continue
@@ -184,7 +177,6 @@ def prepare_aiv_comm(kernel, *, sites=None):
                 if not all(same_domain(item, op) for item in pending):
                     raise ValueError("CommRW commit cannot span different peers or workspaces or lanes")
                 submitted.extend(pending)
-                commits.update((item, op) for item in pending)
                 tails.add(pending[-1])
                 verified.update(pending)
                 pending.clear()
@@ -195,7 +187,6 @@ def prepare_aiv_comm(kernel, *, sites=None):
                 completed = [item for item in submitted if same_domain(item, op)]
                 if not completed:
                     raise ValueError("CommRW drain requires a matching submission in the same block")
-                drains.update((item, op) for item in completed)
                 if all(_name(item) != "v3_read" for item in completed):
                     write_only_drains.add(op)
                 submitted = [item for item in submitted if not same_domain(item, op)]
@@ -221,11 +212,9 @@ def prepare_aiv_comm(kernel, *, sites=None):
             if name in {"v3_wait", "v3_read_signal"}:
                 protocols.add("ub_ctp")
             if name.startswith("v3_"):
-                calls.append(node)
+                operations.append(_PUBLIC.get(name, name[3:]))
 
-    # Count the same lexical occurrences as the exported plan, including a
-    # signal load reused by more than one expression.
-    tirx.stmt_functor.ir_transform(kernel.body, None, visit, ["tirx.SeqStmt", "tirx.Call"])
+    tirx.stmt_functor.post_order_visit(kernel.body, visit)
     if required != verified:
         raise ValueError("Unclosed CommRW batch, unmatched commit or missing drain")
 
@@ -241,9 +230,6 @@ def prepare_aiv_comm(kernel, *, sites=None):
         return tirx.Call(node.dtype, node.op, args, node.annotations, node.span)
 
     body = tirx.stmt_functor.ir_transform(kernel.body, None, rewrite, ["tirx.Call"])
-    if sites is not None:
-        sites.extend(describe_sites(body, calls, commits, drains, unresolved, analyzer))
-    operations = tuple(_PUBLIC.get(name, name[3:]) for name in map(_name, calls))
     paths = tuple(path for path in ("ub_mem", "ub_ctp") if path in protocols)
     lanes = _lane_count(kernel, analyzer) if required else 1
-    return kernel.with_body(body).with_attr("tl.distributed.v3", 1), paths, operations, lanes
+    return kernel.with_body(body).with_attr("tl.distributed.v3", 1), paths, tuple(operations), lanes
