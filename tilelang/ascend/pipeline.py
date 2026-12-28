@@ -21,14 +21,18 @@ from .target import target_is_pto
 from .transform.distributed import (
     AUTO_SYNC,
     add_launch_record,
+    dissolve_explicit_core_blocks,
+    first_manual_sync_op,
     has_any_sync_op,
     has_buffer_alias_map,
-    has_manual_sync_or_core_blocks,
+    has_explicit_core_blocks,
     has_progress_handoff,
+    has_temp_call_annotations,
     lower_distributed_regions,
     mark_distributed,
     preserves_order,
     strip_progress_handoffs,
+    strip_temp_call_annotations,
 )
 
 _MERGE_UB_ALIGNMENT = 32
@@ -137,12 +141,19 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
             if not isinstance(func, tirx.PrimFunc):
                 continue
             if preserves_order(func):
-                # Distributed kernels without explicit manual sync flags or
-                # CUBE/VECTOR blocks share the unified scheduling pipeline;
-                # AutoSchedule preserves statement order on tl.distributed.preserve_order.
-                if not has_manual_sync_or_core_blocks(func):
+                # Distributed kernels without user-written manual sync flags
+                # share the unified scheduling pipeline; AutoSchedule preserves
+                # statement order on tl.distributed.preserve_order.
+                manual_op = first_manual_sync_op(func)
+                if manual_op is None:
                     sched_names.add(gvar.name_hint)
                     auto_sync_names.add(gvar.name_hint)
+                else:
+                    logging.getLogger(__name__).debug(
+                        "Distributed kernel %s contains manual sync op %s; keeping manual synchronization",
+                        gvar.name_hint,
+                        manual_op,
+                    )
             else:
                 sched_names.add(gvar.name_hint)
 
@@ -164,6 +175,11 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
             }
             if handoff_names:
                 sched = strip_progress_handoffs(sched)
+            if any(
+                isinstance(f, tirx.PrimFunc) and gv.name_hint in auto_sync_names and has_explicit_core_blocks(f)
+                for gv, f in sched.functions.items()
+            ):
+                sched = dissolve_explicit_core_blocks(sched)
             sched = ascend_transform.NormalizeControlFlowForSchedule()(sched)
             sched = ascend_transform.NormalizeConflictHints()(sched)
             sched = ascend_transform.MaterializeScheduleUnits()(sched)
@@ -207,6 +223,8 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     if has_ordered:
         mod = lower_distributed_regions(mod)
         mod = ascend_transform.AscendExpandTeamOps()(mod)
+    elif any(isinstance(f, tirx.PrimFunc) and has_temp_call_annotations(f) for f in mod.functions.values()):
+        mod = strip_temp_call_annotations(mod)
     mod = tilelang.transform.Simplify()(mod)
 
     mod = ascend_transform.NormalizeBufferVersion()(mod)

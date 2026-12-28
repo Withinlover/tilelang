@@ -394,6 +394,16 @@ private:
   void AssignCandidateCoreMasks() {
     for (TaskNode *task : all_tasks_) {
       CoreMask mask = GetCandidateCoreMask(task);
+      // Respect explicit core pinning attached by dissolved T.Cube / T.Vector
+      // blocks before narrowing to subcores.
+      if (auto pinned = GetTaskPinnedCoreMask(task->stmt)) {
+        CoreMask narrowed = mask & *pinned;
+        ICHECK_NE(narrowed, kCoreUnassigned)
+            << "Task inside explicit core region is incompatible with its "
+               "assigned core mask ("
+            << static_cast<int>(*pinned) << "): " << task->stmt;
+        mask = narrowed;
+      }
       // Pure scalar values may be recomputed on other cores. Special-register
       // writes affect core-local state and must retain their projected AIV.
       // Keep Cube eligible for configuration consumed by Cube operations.

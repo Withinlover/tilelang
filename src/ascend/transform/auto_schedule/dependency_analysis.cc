@@ -62,6 +62,7 @@ using CoveredDependencyMap =
 struct TaskMemoryOrderInfo {
   bool is_acquire{false};
   bool is_release{false};
+  bool is_ub_barrier{false};
   bool is_progress_poll{false};
   bool is_progress_publish{false};
   bool has_remote_read{false};
@@ -85,6 +86,12 @@ static TaskMemoryOrderInfo InspectTaskMemoryOrder(const TaskNode *task) {
       }
       if (const auto *op_node = op->op.as<OpNode>()) {
         const std::string &op_name = op_node->name;
+        if (op->op.same_as(ascend_data_barrier()) && !op->args.empty()) {
+          if (const auto *ub = op->args[0].as<IntImmNode>();
+              ub && ub->value != 0) {
+            info.is_ub_barrier = true;
+          }
+        }
         if (op->op.same_as(ascend_ubmem_wait_until_local()) ||
             op->op.same_as(ascend_ubmem_wait_until_local_impl()) ||
             op->op.same_as(ascend_team_wait()) ||
@@ -562,7 +569,22 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
             for (TaskNode *rhs_task : accesses[j].tasks) {
               const TaskMemoryOrderInfo &rhs_info = order_info[rhs_task];
               if (rhs_info.is_progress_publish || rhs_info.is_progress_poll ||
-                  rhs_info.is_acquire || rhs_info.is_release) {
+                  rhs_info.is_acquire || rhs_info.is_release ||
+                  rhs_info.is_ub_barrier) {
+                add_pair(ffi::Optional<Var>(), /*distance=*/0, lhs_task,
+                         rhs_task);
+              }
+            }
+          }
+          if (lhs_info.is_ub_barrier) {
+            for (const RegionAccess &rhs : accesses[j].reads) {
+              if (!IsSharedBuffer(rhs.region->buffer))
+                continue;
+              add_pair(ffi::Optional<Var>(), /*distance=*/0, lhs_task,
+                       rhs.task);
+            }
+            for (TaskNode *rhs_task : accesses[j].tasks) {
+              if (order_info[rhs_task].is_progress_publish) {
                 add_pair(ffi::Optional<Var>(), /*distance=*/0, lhs_task,
                          rhs_task);
               }
@@ -570,14 +592,25 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
           }
         }
         // Release: atomic_store/atomic_add(release) waits for earlier GM writes
-        // without blocking subsequent unrelated work.
+        // without blocking subsequent unrelated work; UB data barrier waits for
+        // earlier UB writes before flushing to MTE3/V.
         for (TaskNode *rhs_task : accesses[j].tasks) {
-          if (!order_info[rhs_task].is_release)
-            continue;
-          for (const RegionAccess &lhs : accesses[i].writes) {
-            if (!IsGlobalBuffer(lhs.region->buffer))
-              continue;
-            add_pair(ffi::Optional<Var>(), /*distance=*/0, lhs.task, rhs_task);
+          const TaskMemoryOrderInfo &rhs_info = order_info[rhs_task];
+          if (rhs_info.is_release) {
+            for (const RegionAccess &lhs : accesses[i].writes) {
+              if (!IsGlobalBuffer(lhs.region->buffer))
+                continue;
+              add_pair(ffi::Optional<Var>(), /*distance=*/0, lhs.task,
+                       rhs_task);
+            }
+          }
+          if (rhs_info.is_ub_barrier) {
+            for (const RegionAccess &lhs : accesses[i].writes) {
+              if (!IsSharedBuffer(lhs.region->buffer))
+                continue;
+              add_pair(ffi::Optional<Var>(), /*distance=*/0, lhs.task,
+                       rhs_task);
+            }
           }
         }
       }

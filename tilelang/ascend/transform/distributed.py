@@ -81,8 +81,35 @@ def _mc2_world_arg(name):
     return {"mc2_all_to_all_varlen": -3, "mc2_all_to_all_v_write": -2}.get(name, -5)
 
 
-def has_manual_sync_or_core_blocks(func):
-    """Return True if func has user-written sync flags or explicit CUBE/VECTOR blocks."""
+_CORE_VECTOR0 = 1
+_CORE_CUBE = 2
+_CORE_VECTOR = 5
+
+
+def first_manual_sync_op(func):
+    """Return the first user-written sync intrinsic name in func, or None."""
+    found = None
+
+    def visit(node):
+        nonlocal found
+        if isinstance(node, tirx.Call):
+            op_name = _op_name(node)
+            if op_name in _MANUAL_SYNC_OPS and not (node.annotations and node.annotations.get("tl.ascend.progress_handoff")):
+                found = op_name
+                return False
+        return found is None
+
+    tirx.stmt_functor.pre_order_visit(func.body, visit)
+    return found
+
+
+def has_manual_sync(func):
+    """Return True if func has user-written sync flags."""
+    return first_manual_sync_op(func) is not None
+
+
+def has_explicit_core_blocks(func):
+    """Return True if func contains explicit CUBE or VECTOR SBlock regions."""
     found = False
 
     def visit(node):
@@ -90,8 +117,20 @@ def has_manual_sync_or_core_blocks(func):
         if isinstance(node, tirx.SBlock) and node.name_hint in {"CUBE", "VECTOR"}:
             found = True
             return False
-        if isinstance(node, tirx.Call):
-            if _op_name(node) in _MANUAL_SYNC_OPS and not (node.annotations and node.annotations.get("tl.ascend.progress_handoff")):
+        return not found
+
+    tirx.stmt_functor.pre_order_visit(func.body, visit)
+    return found
+
+
+def has_temp_call_annotations(func):
+    """Return True if func contains temporary scheduling annotations on calls."""
+    found = False
+
+    def visit(node):
+        nonlocal found
+        if isinstance(node, tirx.Call) and node.annotations:
+            if any(str(k) in _TEMP_CALL_ANNOTATIONS for k in node.annotations):
                 found = True
                 return False
         return not found
@@ -176,22 +215,149 @@ def _lower_region(arg, *, remotely_mutable=False):
     return tirx.Call("handle", ir.Op.get(_PREFIX + "region"), args, span=arg.span)
 
 
+def _same_access_ptr(a, b, analyzer):
+    if a.same_as(b):
+        return True
+    if (
+        isinstance(a, tirx.Call)
+        and isinstance(b, tirx.Call)
+        and a.op.same_as(b.op)
+        and len(a.args) == len(b.args)
+        and a.args
+        and isinstance(a.args[0], tirx.BufferLoad)
+        and isinstance(b.args[0], tirx.BufferLoad)
+    ):
+        a_base, b_base = a.args[0], b.args[0]
+        if not a_base.buffer.same_as(b_base.buffer) or len(a_base.indices) != len(b_base.indices):
+            return False
+        return (
+            all(analyzer.can_prove(x == y) for x, y in zip(a_base.indices, b_base.indices))
+            and all(analyzer.can_prove(x == y) for x, y in zip(a.args[1:], b.args[1:]))
+        )
+    return ir.structural_equal(a, b)
+
+
+def _same_region(a, b, analyzer):
+    if a is None or b is None:
+        return a is None and b is None
+    if a.same_as(b):
+        return True
+    if _op_name(a) != "tl.region" or _op_name(b) != "tl.region" or len(a.args) != len(b.args):
+        return False
+    a_base, b_base = a.args[0], b.args[0]
+    if not (isinstance(a_base, tirx.BufferLoad) and isinstance(b_base, tirx.BufferLoad)):
+        return False
+    if not a_base.buffer.same_as(b_base.buffer) or len(a_base.indices) != len(b_base.indices):
+        return False
+    return (
+        all(analyzer.can_prove(x == y) for x, y in zip(a_base.indices, b_base.indices))
+        and all(analyzer.can_prove(x == y) for x, y in zip(a.args[1:], b.args[1:]))
+    )
+
+
 def _same_comm_domain(a, b, analyzer):
     def peer(op):
         return op.args[2] if _name(op) in _COMM_CONTROL else op.args[2].args[1]
 
     return (
-        ir.structural_equal(a.args[0], b.args[0])
+        _same_access_ptr(a.args[0], b.args[0], analyzer)
         and analyzer.can_prove(a.args[1] == b.args[1])
         and analyzer.can_prove(peer(a) == peer(b))
     )
 
 
-def _annotate_completion_footprints(body):
-    """Attach local GM footprints onto v3_commit / v3_drain / mc2_commit / mc2_wait.
+def _may_same_comm_domain(a, b, analyzer):
+    def peer(op):
+        return op.args[2] if _name(op) in _COMM_CONTROL else op.args[2].args[1]
 
-    Called before scheduling so MemoryAccessDetector sees exact GM read/write
-    footprints at doorbell (commit) and completion (drain/wait) points while
+    return (
+        _same_access_ptr(a.args[0], b.args[0], analyzer)
+        and not analyzer.can_prove(a.args[1] != b.args[1])
+        and not analyzer.can_prove(peer(a) != peer(b))
+    )
+
+
+def _uses_var(expr, target_var):
+    found = False
+
+    def visit(node):
+        nonlocal found
+        if isinstance(node, tirx.Var) and node.same_as(target_var):
+            found = True
+
+    tirx.stmt_functor.post_order_visit(expr, visit)
+    return found
+
+
+def _relax_region_over_loop(region_call, loop_var, loop_min, loop_extent):
+    """Widen a tl.region that references loop_var so it remains valid outside the loop."""
+    if region_call is None or _op_name(region_call) != "tl.region" or len(region_call.args) < 2:
+        return region_call
+    base = region_call.args[0]
+    access = region_call.args[1]
+    extents = list(region_call.args[2:])
+    if not isinstance(base, tirx.BufferLoad):
+        return region_call
+    if not any(_uses_var(expr, loop_var) for expr in (*base.indices, *extents)):
+        return region_call
+
+    buf = base.buffer
+    ana = arith.Analyzer()
+    ana.bind(loop_var, ir.Range(loop_min, loop_min + loop_extent))
+    new_indices = []
+    new_extents = []
+    for dim, idx in enumerate(base.indices):
+        ext = extents[dim] if dim < len(extents) else tirx.const(1, idx.dtype)
+        if not (_uses_var(idx, loop_var) or _uses_var(ext, loop_var)):
+            new_indices.append(idx)
+            new_extents.append(ext)
+            continue
+        lo_bound = ana.const_int_bound(idx)
+        hi_bound = ana.const_int_bound(idx + ext)
+        shape_d = buf.shape[dim]
+        if (
+            lo_bound.min_value >= 0
+            and hi_bound.max_value < (1 << 60)
+            and lo_bound.min_value < hi_bound.max_value
+            and (not isinstance(shape_d, tirx.IntImm) or hi_bound.max_value <= int(shape_d.value))
+        ):
+            new_indices.append(tirx.const(int(lo_bound.min_value), idx.dtype))
+            new_extents.append(tirx.const(int(hi_bound.max_value - lo_bound.min_value), ext.dtype))
+        else:
+            new_indices.append(tirx.const(0, idx.dtype))
+            new_extents.append(shape_d)
+    return tirx.Call(
+        region_call.dtype,
+        region_call.op,
+        [tirx.BufferLoad(buf, new_indices), access, *new_extents],
+        region_call.annotations,
+        region_call.span,
+    )
+
+
+def _append_unique_regions(mapping, key, regions, analyzer):
+    if not regions:
+        return
+    dst = mapping.setdefault(key, [])
+    for reg in regions:
+        if not any(_same_region(existing, reg, analyzer) for existing in dst):
+            dst.append(reg)
+
+
+def _merge_transfer_lists(lhs, rhs, analyzer):
+    merged = list(lhs)
+    for op, reg in rhs:
+        if not any(existing_op.same_as(op) and _same_region(existing_reg, reg, analyzer) for existing_op, existing_reg in merged):
+            merged.append((op, reg))
+    return merged
+
+
+def _annotate_completion_footprints(body):
+    """Attach local GM footprints onto v3_commit / v3_drain / mc2_* / mc2_commit / mc2_wait.
+
+    Walks top-down across SeqStmt / For / While / IfThenElse before scheduling
+    so MemoryAccessDetector sees exact GM read/write footprints at doorbell
+    (commit or inline mc2 commit=True) and completion (drain/wait) points while
     keeping tl.region intact.
     """
     analyzer = arith.Analyzer()
@@ -202,67 +368,113 @@ def _annotate_completion_footprints(body):
     mc2_reads: dict[tirx.Call, list[tirx.PrimExpr]] = {}
     mc2_writes: dict[tirx.Call, list[tirx.PrimExpr]] = {}
 
-    def collect(node):
-        if not isinstance(node, tirx.SeqStmt):
-            return
-        pending, submitted = [], []
-        mc2_work: dict[tirx.Var, tuple[list[tirx.PrimExpr], list[tirx.PrimExpr]]] = {}
-        for stmt in node.seq:
-            if isinstance(stmt, tirx.Bind) and _op_name(stmt.value) in _MC2_PREPARE_OPS:
-                call = stmt.value
-                op_name = _op_name(call)
-                reads = [call.args[0]] if len(call.args) >= 1 and _op_name(call.args[0]) == "tl.region" else []
-                writes = []
-                if op_name != "tl.distributed.mc2_all_to_all_v_write" and len(call.args) >= 2 and _op_name(call.args[1]) == "tl.region":
-                    writes = [call.args[1]]
-                mc2_work[stmt.var] = (reads, writes)
-                continue
-            if not isinstance(stmt, tirx.Evaluate):
-                continue
-            op = stmt.value
-            full = _op_name(op)
-            if full == "tl.distributed.mc2_commit" and op.args and op.args[0] in mc2_work:
-                reads, _ = mc2_work[op.args[0]]
-                if reads:
-                    mc2_reads[op] = reads
-                continue
-            if full == "tl.distributed.mc2_wait" and op.args and op.args[0] in mc2_work:
-                _, writes = mc2_work[op.args[0]]
-                if writes:
-                    mc2_writes[op] = writes
-                continue
-            name = _name(op)
-            if name in {"v3_read", "v3_write"} and int(op.args[4]) == 0:
-                pending.append(op)
-                continue
-            if name == "v3_commit":
-                matched = [item for item in pending if _same_comm_domain(item, op, analyzer)]
-                reads = [item.args[3] for item in matched if _name(item) == "v3_write" and _op_name(item.args[3]) == "tl.region"]
-                writes = [item.args[3] for item in matched if _name(item) == "v3_read" and _op_name(item.args[3]) == "tl.region"]
-                if reads:
-                    commit_reads[op] = reads
-                if writes:
-                    commit_writes[op] = writes
-                submitted.extend(matched)
-                pending = [item for item in pending if not _same_comm_domain(item, op, analyzer)]
-                continue
-            if name == "v3_drain":
-                completed = [item for item in submitted if _same_comm_domain(item, op, analyzer)]
-                writes = [item.args[3] for item in completed if _name(item) == "v3_read" and _op_name(item.args[3]) == "tl.region"]
-                reads = [
-                    item.args[3]
-                    for item in completed
-                    if _name(item) in {"v3_write", "v3_write_notify"} and _op_name(item.args[3]) == "tl.region"
-                ]
-                if writes:
-                    drain_writes[op] = writes
-                if reads:
-                    drain_reads[op] = reads
-                submitted = [item for item in submitted if not _same_comm_domain(item, op, analyzer)]
-            elif name in _COMM_DATA:
-                submitted.append(op)
+    def walk(stmt, pending, submitted, mc2_work):
+        if isinstance(stmt, tirx.SeqStmt):
+            for child in stmt.seq:
+                pending, submitted, mc2_work = walk(child, pending, submitted, mc2_work)
+            return pending, submitted, mc2_work
+        if isinstance(stmt, tirx.For):
+            sub_p, sub_s, sub_m = walk(stmt.body, list(pending), list(submitted), dict(mc2_work))
+            relaxed_p = [(op, _relax_region_over_loop(reg, stmt.loop_var, stmt.min, stmt.extent)) for op, reg in sub_p]
+            relaxed_s = [(op, _relax_region_over_loop(reg, stmt.loop_var, stmt.min, stmt.extent)) for op, reg in sub_s]
+            if analyzer.can_prove(stmt.extent > 0):
+                return relaxed_p, relaxed_s, mc2_work
+            return (
+                _merge_transfer_lists(pending, relaxed_p, analyzer),
+                _merge_transfer_lists(submitted, relaxed_s, analyzer),
+                mc2_work,
+            )
+        if isinstance(stmt, tirx.While):
+            sub_p, sub_s, _ = walk(stmt.body, list(pending), list(submitted), dict(mc2_work))
+            return (
+                _merge_transfer_lists(pending, sub_p, analyzer),
+                _merge_transfer_lists(submitted, sub_s, analyzer),
+                mc2_work,
+            )
+        if isinstance(stmt, tirx.IfThenElse):
+            then_p, then_s, then_m = walk(stmt.then_case, list(pending), list(submitted), dict(mc2_work))
+            if stmt.else_case is not None:
+                else_p, else_s, else_m = walk(stmt.else_case, list(pending), list(submitted), dict(mc2_work))
+            else:
+                else_p, else_s, else_m = list(pending), list(submitted), dict(mc2_work)
+            merged_m = dict(mc2_work)
+            merged_m.update(then_m)
+            merged_m.update(else_m)
+            return (
+                _merge_transfer_lists(then_p, else_p, analyzer),
+                _merge_transfer_lists(then_s, else_s, analyzer),
+                merged_m,
+            )
+        if isinstance(stmt, tirx.AttrStmt):
+            return walk(stmt.body, pending, submitted, mc2_work)
+        if isinstance(stmt, tirx.SBlock):
+            return walk(stmt.body, pending, submitted, mc2_work)
+        if isinstance(stmt, tirx.SBlockRealize):
+            return walk(stmt.block.body, pending, submitted, mc2_work)
+        if isinstance(stmt, tirx.Bind) and _op_name(stmt.value) in _MC2_PREPARE_OPS:
+            call = stmt.value
+            reads = [
+                arg
+                for arg in call.args
+                if _op_name(arg) == "tl.region"
+                and len(arg.args) >= 2
+                and isinstance(arg.args[1], tirx.IntImm)
+                and (int(arg.args[1].value) & 1)
+            ]
+            writes = [
+                arg
+                for arg in call.args
+                if _op_name(arg) == "tl.region"
+                and len(arg.args) >= 2
+                and isinstance(arg.args[1], tirx.IntImm)
+                and (int(arg.args[1].value) & 2)
+            ]
+            auto_commit = bool(call.args and isinstance(call.args[-1], tirx.IntImm) and int(call.args[-1].value) != 0)
+            if auto_commit and reads:
+                _append_unique_regions(mc2_reads, call, reads, analyzer)
+            mc2_work[stmt.var] = (reads, writes)
+            return pending, submitted, mc2_work
+        if not isinstance(stmt, tirx.Evaluate):
+            return pending, submitted, mc2_work
+        op = stmt.value
+        full = _op_name(op)
+        if full == "tl.distributed.mc2_commit" and op.args and op.args[0] in mc2_work:
+            reads, _ = mc2_work[op.args[0]]
+            _append_unique_regions(mc2_reads, op, reads, analyzer)
+            return pending, submitted, mc2_work
+        if full == "tl.distributed.mc2_wait" and op.args and op.args[0] in mc2_work:
+            reads, writes = mc2_work[op.args[0]]
+            _append_unique_regions(mc2_writes, op, writes, analyzer)
+            _append_unique_regions(mc2_reads, op, reads, analyzer)
+            return pending, submitted, mc2_work
+        name = _name(op)
+        if name in {"v3_read", "v3_write"} and int(op.args[4]) == 0:
+            reg = op.args[3] if _op_name(op.args[3]) == "tl.region" else None
+            pending.append((op, reg))
+            return pending, submitted, mc2_work
+        if name == "v3_commit":
+            matched = [(item, reg) for item, reg in pending if _may_same_comm_domain(item, op, analyzer)]
+            reads = [reg for item, reg in matched if _name(item) == "v3_write" and reg is not None]
+            writes = [reg for item, reg in matched if _name(item) == "v3_read" and reg is not None]
+            _append_unique_regions(commit_reads, op, reads, analyzer)
+            _append_unique_regions(commit_writes, op, writes, analyzer)
+            submitted = _merge_transfer_lists(submitted, matched, analyzer)
+            pending = [(item, reg) for item, reg in pending if not _same_comm_domain(item, op, analyzer)]
+            return pending, submitted, mc2_work
+        if name == "v3_drain":
+            completed = [(item, reg) for item, reg in submitted if _may_same_comm_domain(item, op, analyzer)]
+            writes = [reg for item, reg in completed if _name(item) == "v3_read" and reg is not None]
+            reads = [reg for item, reg in completed if _name(item) in {"v3_write", "v3_write_notify"} and reg is not None]
+            _append_unique_regions(drain_writes, op, writes, analyzer)
+            _append_unique_regions(drain_reads, op, reads, analyzer)
+            submitted = [(item, reg) for item, reg in submitted if not _same_comm_domain(item, op, analyzer)]
+            return pending, submitted, mc2_work
+        if name in _COMM_DATA:
+            reg = op.args[3] if len(op.args) > 3 and _op_name(op.args[3]) == "tl.region" else None
+            submitted.append((op, reg))
+        return pending, submitted, mc2_work
 
-    tirx.stmt_functor.post_order_visit(body, collect)
+    walk(body, [], [], {})
     if not (commit_reads or commit_writes or drain_writes or drain_reads or mc2_reads or mc2_writes):
         return body
 
@@ -331,6 +543,206 @@ def strip_progress_handoffs(func, _mod, _ctx):
         return None
 
     body = tirx.stmt_functor.ir_transform(func.body, None, rewrite, ["tirx.Evaluate"])
+    return func.with_body(body)
+
+
+def _dissolve_explicit_core_blocks_func(func):
+    """Dissolve explicit CUBE/VECTOR SBlocks into core-pinned tasks before scheduling."""
+    if not has_explicit_core_blocks(func):
+        return func
+
+    def wrap_task(stmt, core_mask):
+        if isinstance(stmt, (tirx.AllocBuffer, tirx.DeclBuffer)):
+            return stmt
+        if isinstance(stmt, tirx.AttrStmt) and stmt.attr_key == "tl.ascend_task":
+            node = dict(stmt.node) if isinstance(stmt.node, ir.Map) else {}
+            node["pinned_core_mask"] = tirx.IntImm("int64", core_mask)
+            return tirx.AttrStmt(node, stmt.attr_key, stmt.value, stmt.body)
+        return tirx.AttrStmt(
+            {"pinned_core_mask": tirx.IntImm("int64", core_mask)},
+            "tl.ascend_task",
+            tirx.IntImm("int32", 1),
+            stmt,
+        )
+
+    def rewrite_kernel_root(root, outer_cthread_iv):
+        hoisted_allocs = []
+        hoisted_cthread_iv = None
+        max_vector_count = 0
+
+        def dissolve_core_block(block):
+            nonlocal hoisted_cthread_iv, max_vector_count
+            hoisted_allocs.extend(block.alloc_buffers)
+            inner = block.body
+            if block.name_hint == "CUBE":
+                return dissolve(inner, _CORE_CUBE)
+            vcount = int(block.annotations["vector_count"]) if block.annotations and "vector_count" in block.annotations else 2
+            max_vector_count = max(max_vector_count, vcount)
+            target_mask = _CORE_VECTOR0 if vcount == 1 else _CORE_VECTOR
+            if (
+                isinstance(inner, tirx.AttrStmt)
+                and inner.attr_key == "thread_extent"
+                and isinstance(inner.node, tirx.IterVar)
+                and inner.node.thread_tag == "cthread"
+            ):
+                inner_iv = inner.node
+                inner = inner.body
+                if outer_cthread_iv is not None:
+                    inner = tirx.stmt_functor.substitute(inner, {inner_iv.var: outer_cthread_iv.var})
+                elif hoisted_cthread_iv is None:
+                    hoisted_cthread_iv = inner_iv
+                else:
+                    inner = tirx.stmt_functor.substitute(inner, {inner_iv.var: hoisted_cthread_iv.var})
+                    if isinstance(inner_iv.dom.extent, tirx.IntImm) and isinstance(hoisted_cthread_iv.dom.extent, tirx.IntImm):
+                        if int(inner_iv.dom.extent.value) > int(hoisted_cthread_iv.dom.extent.value):
+                            hoisted_cthread_iv = tirx.IterVar(
+                                inner_iv.dom,
+                                hoisted_cthread_iv.var,
+                                hoisted_cthread_iv.iter_type,
+                                hoisted_cthread_iv.thread_tag,
+                            )
+            return dissolve(inner, target_mask)
+
+        def dissolve(stmt, active_mask):
+            if isinstance(stmt, tirx.SeqStmt):
+                flat = []
+                for child in stmt.seq:
+                    out = dissolve(child, active_mask)
+                    if isinstance(out, tirx.SeqStmt):
+                        flat.extend(out.seq)
+                    else:
+                        flat.append(out)
+                return flat[0] if len(flat) == 1 else tirx.SeqStmt(flat)
+            if isinstance(stmt, tirx.For):
+                if stmt.kind in (tirx.ForKind.SERIAL, tirx.ForKind.UNROLLED):
+                    new_body = dissolve(stmt.body, active_mask)
+                    return tirx.For(
+                        stmt.loop_var,
+                        stmt.min,
+                        stmt.extent,
+                        stmt.kind,
+                        new_body,
+                        stmt.thread_binding,
+                        stmt.annotations,
+                        stmt.step,
+                    )
+                return wrap_task(stmt, active_mask) if active_mask is not None else stmt
+            if isinstance(stmt, tirx.IfThenElse):
+                then_case = dissolve(stmt.then_case, active_mask)
+                else_case = dissolve(stmt.else_case, active_mask) if stmt.else_case is not None else None
+                return tirx.IfThenElse(stmt.condition, then_case, else_case)
+            if isinstance(stmt, tirx.AttrStmt):
+                if stmt.attr_key == "tl.ascend_task":
+                    return wrap_task(stmt, active_mask) if active_mask is not None else stmt
+                return tirx.AttrStmt(stmt.node, stmt.attr_key, stmt.value, dissolve(stmt.body, active_mask))
+            if isinstance(stmt, tirx.SBlock):
+                if stmt.name_hint in {"CUBE", "VECTOR"}:
+                    return dissolve_core_block(stmt)
+                return wrap_task(stmt, active_mask) if active_mask is not None else stmt
+            if (
+                isinstance(stmt, tirx.SBlockRealize)
+                and not stmt.iter_values
+                and isinstance(stmt.predicate, tirx.IntImm)
+                and int(stmt.predicate.value) == 1
+                and stmt.block.name_hint in {"CUBE", "VECTOR"}
+            ):
+                return dissolve_core_block(stmt.block)
+            return wrap_task(stmt, active_mask) if active_mask is not None else stmt
+
+        new_body = dissolve(root.body, None)
+        new_allocs = [*root.alloc_buffers, *hoisted_allocs]
+        new_ann = dict(root.annotations) if root.annotations else {}
+        if max_vector_count > 0 and "vector_count" not in new_ann:
+            if outer_cthread_iv is not None and isinstance(outer_cthread_iv.dom.extent, tirx.IntImm):
+                new_ann["vector_count"] = tirx.IntImm("int32", int(outer_cthread_iv.dom.extent.value))
+            else:
+                new_ann["vector_count"] = tirx.IntImm("int32", max_vector_count)
+        new_root = tirx.SBlock(
+            root.iter_vars,
+            root.reads,
+            root.writes,
+            root.name_hint,
+            new_body,
+            root.init,
+            new_allocs,
+            root.match_buffers,
+            new_ann,
+        )
+        if outer_cthread_iv is None and hoisted_cthread_iv is not None:
+            return tirx.AttrStmt(hoisted_cthread_iv, "thread_extent", hoisted_cthread_iv.dom.extent, new_root)
+        return new_root
+
+    def walk_outer(stmt, outer_cthread_iv):
+        if isinstance(stmt, tirx.AttrStmt):
+            next_iv = outer_cthread_iv
+            if stmt.attr_key == "thread_extent" and isinstance(stmt.node, tirx.IterVar) and stmt.node.thread_tag == "cthread":
+                next_iv = stmt.node
+            new_body = walk_outer(stmt.body, next_iv)
+            return tirx.AttrStmt(stmt.node, stmt.attr_key, stmt.value, new_body)
+        if isinstance(stmt, tirx.SBlock):
+            if stmt.name_hint == "tilelang_root":
+                return rewrite_kernel_root(stmt, outer_cthread_iv)
+            return tirx.SBlock(
+                stmt.iter_vars,
+                stmt.reads,
+                stmt.writes,
+                stmt.name_hint,
+                walk_outer(stmt.body, outer_cthread_iv),
+                stmt.init,
+                stmt.alloc_buffers,
+                stmt.match_buffers,
+                stmt.annotations,
+            )
+        if isinstance(stmt, tirx.SBlockRealize):
+            new_block = walk_outer(stmt.block, outer_cthread_iv)
+            if isinstance(new_block, tirx.SBlock):
+                return tirx.SBlockRealize(stmt.iter_values, stmt.predicate, new_block)
+            return new_block
+        if isinstance(stmt, tirx.SeqStmt):
+            return tirx.SeqStmt([walk_outer(s, outer_cthread_iv) for s in stmt.seq])
+        if isinstance(stmt, tirx.For):
+            return tirx.For(
+                stmt.loop_var,
+                stmt.min,
+                stmt.extent,
+                stmt.kind,
+                walk_outer(stmt.body, outer_cthread_iv),
+                stmt.thread_binding,
+                stmt.annotations,
+                stmt.step,
+            )
+        if isinstance(stmt, tirx.IfThenElse):
+            return tirx.IfThenElse(
+                stmt.condition,
+                walk_outer(stmt.then_case, outer_cthread_iv),
+                walk_outer(stmt.else_case, outer_cthread_iv) if stmt.else_case is not None else None,
+            )
+        return stmt
+
+    return func.with_body(walk_outer(func.body, None))
+
+
+@tirx.transform.prim_func_pass(opt_level=0, name="tl.DissolveExplicitCoreBlocks")
+def dissolve_explicit_core_blocks(func, _mod, _ctx):
+    """Dissolve explicit CUBE/VECTOR blocks on auto-synced kernels into core-pinned tasks."""
+    if not preserves_order(func):
+        return func
+    return _dissolve_explicit_core_blocks_func(func)
+
+
+@tirx.transform.prim_func_pass(opt_level=0, name="tl.StripTempCallAnnotations")
+def strip_temp_call_annotations(func, _mod, _ctx):
+    """Remove temporary scheduling annotations left on non-distributed kernels after InsertSync."""
+
+    def rewrite_call(node):
+        if not node.annotations:
+            return None
+        cleaned = {k: v for k, v in node.annotations.items() if str(k) not in _TEMP_CALL_ANNOTATIONS}
+        if len(cleaned) == len(node.annotations):
+            return None
+        return tirx.Call(node.dtype, node.op, node.args, cleaned, node.span)
+
+    body = tirx.stmt_functor.ir_transform(func.body, None, rewrite_call, ["tirx.Call"])
     return func.with_body(body)
 
 

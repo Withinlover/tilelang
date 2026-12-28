@@ -363,7 +363,11 @@ PrimFunc RewriteFlagToBufFn(PrimFunc f) {
   if (has_spill) {
     ICHECK_LE(mutex_running, kMaxBufId)
         << "RewriteFlagToBuf: total spilled mutex slots (" << mutex_running
-        << ") exceed the shared pool of " << kMaxBufId << "." << layout.str();
+        << ") exceed the shared pool of " << kMaxBufId
+        << ". Consider using T.serial instead of a large "
+           "T.unroll(..., explicit=True) factor so unidirectional flags stay "
+           "within the hardware flag/mutex budget."
+        << layout.str();
   }
 
   FlagToBufRewriter rewriter(std::move(assign),

@@ -236,10 +236,12 @@ private:
     // metadata reads mutable state. Lowering uses these expressions at
     // accesses, so retain their reads as well as excluding the viewed storage
     // from reuse.
-    auto visit_mutable_layout = [&](const PrimExpr &expr) {
-      if (mode_ == AccessMode::kPhysical &&
-          SideEffect(expr) > CallEffectKind::kPure) {
+    auto visit_mutable_layout = [&](const PrimExpr &expr,
+                                    bool visit_logical_vars = false) {
+      if (SideEffect(expr) > CallEffectKind::kPure) {
         UpdateOpaqueAccessVar(buffer->data);
+        VisitExpr(expr);
+      } else if (visit_logical_vars && mode_ == AccessMode::kLogical) {
         VisitExpr(expr);
       }
     };
@@ -247,7 +249,7 @@ private:
       visit_mutable_layout(extent);
     for (const PrimExpr &stride : buffer->strides)
       visit_mutable_layout(stride);
-    visit_mutable_layout(buffer->elem_offset);
+    visit_mutable_layout(buffer->elem_offset, /*visit_logical_vars=*/true);
     if (mode_ == AccessMode::kLogical &&
         (IsL0ABuffer(buffer) || IsL0BBuffer(buffer) || IsL0CBuffer(buffer))) {
       Optional<PrimExpr> pitch = operation_pitches_.Get(buffer->data);
@@ -1283,9 +1285,10 @@ private:
           op_name == "tl.distributed.mc2_all_to_all" ||
           op_name == "tl.distributed.mc2_all_to_all_varlen" ||
           op_name == "tl.distributed.mc2_all_to_all_v_write") {
-        // MC2 preparation only binds handles; actual GM reads/writes occur at
-        // mc2_commit and mc2_wait (recorded via annotations above). Still visit
-        // scalar index/extent arguments for variable dependencies.
+        // MC2 preparation only binds handles when commit=False; when
+        // commit=True, _annotate_completion_footprints attaches
+        // tl.distributed.mc2_reads so GM reads are recorded at this task.
+        // Still visit scalar index/extent arguments for variable dependencies.
         for (const PrimExpr &arg : op->args) {
           if (const auto *reg = arg.as<CallNode>();
               reg && reg->op.same_as(region_op) && reg->args.size() >= 2) {
@@ -1297,6 +1300,11 @@ private:
               VisitExpr(reg->args[i]);
           } else {
             VisitExpr(arg);
+          }
+        }
+        if (auto ann = op->annotations.Get("tl.distributed.mc2_reads")) {
+          for (const PrimExpr &reg : Downcast<Array<PrimExpr>>(ann.value())) {
+            VisitExpr(reg);
           }
         }
         return;

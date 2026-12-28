@@ -160,7 +160,13 @@ def mapped_copy(ref, local, *, read, l2_cache_ctrl):
         raise ValueError("Mapped UB_MEM needs 32-byte aligned addresses and size")
     # Model the remote allocation as its own fixed-size tile. The signed
     # displacement selects a rank, and is not an index into the local tile.
+    # Bind the UB table load on PIPE_S when inside an active IRBuilder so
+    # InsertSync emits MTE2->S after loading peer_offsets.
+    from tvm.script.ir_builder import IRBuilder
+
     delta = ref.offsets[ref.peer]
+    if IRBuilder.current() is not None:
+        delta = _T.bind(delta)
     gm = tirx.decl_buffer((count,), "uint8", data=ref.region.buffer.data, elem_offset=tirx.Cast("int64", start) + delta)
     ub = tirx.decl_buffer((count,), "uint8", data=local.buffer.data, elem_offset=ub_start)
     if read:

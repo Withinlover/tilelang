@@ -410,3 +410,288 @@ def test_non_mesh_device_wait_no_duplicate_sync():
         < body2.index("asc_sync_wait(PIPE_S, PIPE_MTE2")
         < body2.index("X")
     )
+
+
+@pytest.mark.parametrize("backend", ["mc2_ccu", "mc2_aicpu_ts"])
+def test_mc2_inline_commit_and_wait_auto_sync(backend):
+    ROWS, HALF = 2, 64
+    SHAPE = (ROWS, 2 * HALF)
+
+    @T.prim_func
+    def mc2_inline_auto(
+        X: T.Tensor(SHAPE, "float32"),
+        Inbox: T.Tensor(SHAPE, "float32"),
+        Y: T.Tensor(SHAPE, "float32"),
+        Z: T.Tensor(SHAPE, "float32"),
+    ):
+        with T.Kernel(ROWS, mesh=(2,)) as (rank, bx):
+            ub = T.alloc_shared((HALF,), "float32")
+            out_ub = T.alloc_shared((HALF,), "float32")
+            T.copy(T.remote(X[bx, HALF:], peer=1 - rank), ub)
+            T.copy(ub, Inbox[bx, :HALF])
+
+            ch = T.channel(1 - rank, protocol="ub_ctp", lane=bx)
+            T.read(ch, T.remote(X[bx, :HALF], peer=1 - rank), Inbox[bx, HALF:])
+            T.drain(ch)
+
+            work = T.mc2_all_reduce(Inbox, Y, op="sum", commit=True)
+            T.mc2_wait(work)
+
+            # Overwriting Inbox directly from UB after mc2_wait requires S->MTE3 WAR.
+            T.copy(ub, Inbox[bx, :HALF])
+            T.copy(Y[bx, :HALF], out_ub)
+            T.copy(out_ub, Z[bx, :HALF])
+
+    a = export_source(mc2_inline_auto, backend=backend)
+    body = _kernel_body(a.source)
+    assert "#define TL_V3_SYNC_MANAGED 1" in a.source
+    assert "PIPE_ALL" not in a.source
+    assert not _has_event7(a.source)
+    assert "PIPE_MTE2, PIPE_MTE3" in body
+    mc2_pos = body.index(".AllReduce<true>(")
+    wait_pos = body.index(".Wait(", mc2_pos)
+    assert body.index("PIPE_MTE3, PIPE_S") < mc2_pos
+    assert wait_pos < body.index("PIPE_S, PIPE_MTE3", wait_pos)
+    assert wait_pos < body.index("PIPE_S, PIPE_MTE2", wait_pos)
+
+
+def test_cross_control_flow_mc2_and_varlen_footprints():
+    WIDTH = 64
+
+    @T.prim_func
+    def loop_mc2_commit_wait(
+        Src: T.Tensor((2, WIDTH), "float32"),
+        Inbox: T.Tensor((WIDTH,), "float32"),
+        Y: T.Tensor((WIDTH,), "float32"),
+        Out: T.Tensor((2, WIDTH), "float32"),
+    ):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            in_ub = T.alloc_shared((WIDTH,), "float32")
+            out_ub = T.alloc_shared((WIDTH,), "float32")
+            work = T.mc2_all_reduce(Inbox, Y, op="sum", repeat=2, commit=False)
+            for r in T.serial(2):
+                T.copy(Src[r, :], in_ub)
+                T.copy(in_ub, Inbox[:])
+                T.mc2_commit(work)
+                T.mc2_wait(work)
+                T.copy(Y[:], out_ub)
+                T.copy(out_ub, Out[r, :])
+
+    a = export_source(loop_mc2_commit_wait, backend="mc2_ccu")
+    body = _kernel_body(a.source)
+    assert "#define TL_V3_SYNC_MANAGED 1" in a.source
+    assert "PIPE_ALL" not in a.source
+    commit_pos = body.index(".Commit(")
+    wait_pos = body.index(".Wait(", commit_pos)
+    assert body.index("PIPE_MTE3, PIPE_S") < commit_pos
+    assert wait_pos < body.index("PIPE_S, PIPE_MTE2", wait_pos)
+
+    @T.prim_func
+    def varlen_tables_auto(
+        X: T.Tensor((4,), "float16"),
+        Y: T.Tensor((4,), "float16"),
+        ScSrc: T.Tensor((2,), "uint64"),
+        Sc: T.Tensor((2,), "uint64"),
+        Sd: T.Tensor((2,), "uint64"),
+        Rc: T.Tensor((2,), "uint64"),
+        Rd: T.Tensor((2,), "uint64"),
+    ):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            sc_ub = T.alloc_shared((2,), "uint64")
+            T.copy(ScSrc[:], sc_ub)
+            T.copy(sc_ub, Sc[:])
+            work = T.mc2_all_to_all_varlen(
+                X, Y, send_counts=Sc, send_displs=Sd, recv_counts=Rc, recv_displs=Rd, commit=True
+            )
+            T.mc2_wait(work)
+
+    a2 = export_source(varlen_tables_auto, backend="mc2_ccu")
+    body2 = _kernel_body(a2.source)
+    assert "#define TL_V3_SYNC_MANAGED 1" in a2.source
+    assert "PIPE_ALL" not in a2.source
+    a2av_pos = body2.index(".AllToAllV<true>(")
+    assert body2.index("PIPE_MTE3, PIPE_S") < a2av_pos
+
+
+def test_explicit_cube_vector_blocks_auto_sync():
+    M, K, N = 32, 64, 64
+
+    @T.prim_func
+    def explicit_mixed_auto(
+        X: T.Tensor((M, K), "float32"),
+        W: T.Tensor((N, K), "float32"),
+        PeerX: T.Tensor((M, K), "float32"),
+        Send: T.Tensor((M, N), "float32"),
+        Y: T.Tensor((2 * M, N), "float32"),
+        Ready: T.Tensor((1,), "uint64"),
+    ):
+        with T.MixedKernel(1, sids=1, mesh=(2,)) as (rank, bx, sid):
+            peer = 1 - rank
+            with T.Vector(1):
+                tile = T.alloc_shared((M, K), "float32")
+                T.copy(T.remote(X[:, :], peer=peer), tile)
+                T.copy(tile, PeerX)
+            with T.Cube():
+                x = T.alloc_l1((M, K), "float32")
+                w = T.alloc_l1((N, K), "float32")
+                acc = T.alloc_l0c((M, N), "float32")
+                T.set_hf32_mode(None)
+                T.copy(W, w)
+                T.copy(PeerX, x)
+                T.gemm(x, w, acc, transpose_B=True, clear_accum=True)
+                T.copy(acc, Send)
+            with T.Vector(1):
+                ch = T.channel(peer, protocol="ub_ctp")
+                T.write(
+                    ch,
+                    Send[:, :],
+                    T.remote(Y[rank * M : rank * M + M, :], peer=peer),
+                    notify=(T.remote(Ready[0], peer=peer), 1),
+                )
+                T.drain(ch)
+                T.wait_until(Ready[0], 1, cond="eq", scope="window")
+
+    a = export_source(explicit_mixed_auto, backend="aiv_comm")
+    assert a.mixed and a.blocks == 1
+    assert "#define TL_V3_SYNC_MANAGED 1" in a.source
+    assert "PIPE_ALL" not in a.source
+    assert not _has_event7(a.source)
+    assert "_arrive(" in a.source and "_wait(" in a.source
+    assert "GemmConservative<" in a.source
+
+    @T.prim_func
+    def explicit_dual_aiv_auto(
+        X: T.Tensor((2, 64), "float32"),
+        Y: T.Tensor((2, 64), "float32"),
+    ):
+        with T.MixedKernel(1, sids=2, mesh=(2,)) as (rank, bx, sid):
+            with T.Vector(2) as vsid:
+                tile = T.alloc_shared((64,), "float32")
+                if vsid == 0:
+                    T.copy(T.remote(X[0, :], peer=1 - rank), tile)
+                    T.copy(tile, Y[0, :])
+                else:
+                    T.copy(T.remote(X[1, :], peer=1 - rank), tile)
+                    T.copy(tile, Y[1, :])
+
+    a2 = export_source(explicit_dual_aiv_auto, backend="aiv_comm")
+    assert a2.mixed
+    assert "#define TL_V3_SYNC_MANAGED 1" in a2.source
+    assert "PIPE_ALL" not in a2.source
+    assert "PIPE_MTE2, PIPE_MTE3" in a2.source
+
+
+def test_distributed_manual_multi_buffer_ping_pong_auto_sync():
+    WIDTH = 64
+
+    @T.prim_func
+    def ping_pong_comm(
+        X: T.Tensor((8, WIDTH), "float32"),
+        Inbox: T.Tensor((2, WIDTH), "float32"),
+        Y: T.Tensor((8, WIDTH), "float32"),
+    ):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            tile = T.alloc_shared((2, WIDTH), "float32")
+            T.annotate_manual_multi_buffer(tile, {Inbox: 2})
+            peer = 1 - rank
+            ch = T.channel(peer, protocol="ub_ctp")
+            for k in T.serial(8):
+                T.read(ch, T.remote(X[k, :], peer=peer), Inbox[k % 2, :])
+                T.drain(ch)
+                T.copy(Inbox[k % 2, :], tile[k % 2, :])
+                T.copy(tile[k % 2, :], Y[k, :])
+
+    a = export_source(ping_pong_comm, backend="aiv_comm")
+    body = _kernel_body(a.source)
+    assert "#define TL_V3_SYNC_MANAGED 1" in a.source
+    assert "PIPE_ALL" not in a.source
+    # Manual 2-slot ping-pong produces dynamic 2-version event IDs (& 1 / % 2)
+    # rather than collapsing to a single-slot serial flag.
+    assert re.search(r"asc_sync_(?:notify|wait)\(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>\([^)]*(?:& 1|% 2)", body)
+    assert re.search(r"asc_sync_(?:notify|wait)\(PIPE_MTE3, PIPE_MTE2, static_cast<event_t>\([^)]*(?:& 1|% 2)", body)
+
+
+def test_mapped_ub_mem_and_mte3_atomic_add_auto_sync():
+    @T.prim_func
+    def mapped_auto(X: T.Tensor((1024,), "uint8"), Off: T.Tensor((4,), "int64")):
+        with T.Kernel(1):
+            offsets = T.alloc_shared((4,), "int64")
+            ub = T.alloc_shared((160,), "uint8")
+            T.copy(Off, offsets)
+            T.copy(T.remote(X[64:224], peer=1, peer_offsets=offsets), ub, l2_cache_ctrl="NOTALLOC_KEEP")
+            T.copy(ub, T.remote(X[256:416], peer=1, peer_offsets=offsets), l2_cache_ctrl="NOTALLOC_CI")
+            T.atomic_store(T.remote(X[512:520], peer=1, peer_offsets=offsets), 1, memory_order="release")
+
+    src = tilelang.lower(mapped_auto, target="ascend", runtime_only=True).kernel_source
+    body = _kernel_body(src)
+    assert "PIPE_ALL" not in src
+    assert not _has_event7(src)
+    assert (
+        body.index("PIPE_MTE2, PIPE_S")
+        < body.index("PIPE_MTE2, PIPE_MTE3")
+        < body.index("PIPE_MTE3, PIPE_S")
+        < body.index("asc_sync_data_barrier(DSB_DDR)")
+        < body.index("asc_atomic_exch(")
+    )
+
+    @T.prim_func
+    def mte3_release_add(C: T.Tensor((32,), "uint32"), X: T.Tensor((16,), "int32"), Y: T.Tensor((16,), "int32")):
+        with T.Kernel(1):
+            tile = T.alloc_shared((16,), "int32")
+            T.copy(X[:], tile)
+            T.copy(tile, Y[:])
+            T.atomic_add(C[0], 1, memory_order="release", annotations={"engine": "mte3"})
+
+    lowered = tilelang.lower(mte3_release_add, target="ascend", runtime_only=True)
+    body2 = _kernel_body(lowered.kernel_source)
+    assert not _has_event7(lowered.kernel_source)
+    assert (
+        body2.index("PIPE_MTE3, PIPE_S")
+        < body2.index("asc_sync_data_barrier(DSB_DDR)")
+        < body2.index("asc_sync_data_barrier(DSB_UB)")
+        < body2.index("asc_set_atomic_add_int32")
+        < body2.index("asc_set_atomic_none")
+    )
+    # Temporary scheduling annotations are stripped from non-mesh lowered TIR.
+    assert "tl.ascend.memory_order" not in str(lowered.device_mod)
+
+
+def test_silent_fallback_emits_debug_log():
+    import logging
+
+    records = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    logger = logging.getLogger("tilelang.ascend.pipeline")
+    handler = _ListHandler()
+    old_level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    try:
+        a = export_source(ub_mem_add.pull_add, backend="aiv_comm")
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+    assert "#define TL_V3_SYNC_MANAGED 1" not in a.source
+    assert any("pull_add" in msg and "tl.ascend_set_flag" in msg for msg in records)
+
+
+def test_flag_pool_overflow_reports_actionable_hint():
+    @T.prim_func
+    def too_many_unrolled_waits(
+        Ready: T.Tensor((42,), "uint64"),
+        X: T.Tensor((42, 16), "int32"),
+        Y: T.Tensor((42, 16), "int32"),
+    ):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            tile = T.alloc_shared((16,), "int32")
+            for i in T.unroll(42, explicit=True):
+                T.wait_until(Ready[i], 1, cond="eq", scope="window")
+                T.copy(X[i, :], tile)
+                T.copy(tile, Y[i, :])
+
+    with pytest.raises(tilelang.tvm.error.InternalError, match="T.serial"):
+        export_source(too_many_unrolled_waits, backend="aiv_comm")
