@@ -1,11 +1,13 @@
 /*!
  * \file mark_scalar_dcache_bypass.cc
  * \brief Rewrite scalar BufferLoad/BufferStore on global buffers that have
- * writes (either scalar BufferStore or MTE copy) into explicit
+ * writes (scalar stores, MTE copies or communication) into explicit
  * ascend_read/write_gm_bypass_dcache Call nodes.
  *
  * Read-only inputs use dcache unless another agent may publish to them.
  */
+
+#include <unordered_set>
 
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/tirx/analysis.h>
@@ -16,6 +18,7 @@
 
 #include "../../../3rdparty/tvm/src/tirx/transform/ir_utils.h"
 #include "ascend/op/builtin.h"
+#include "op/builtin.h"
 
 namespace tvm {
 namespace tl {
@@ -40,13 +43,29 @@ bool IsGlobalBufferVar(const Var &var) {
  *  - BufferStore to a global buffer
  *  - MTE copy ops (ascend_copy_ubuf_to_gm / ascend_copy_matrix_cc_to_gm)
  *    whose destination is a global buffer.
+ *  - Writable mesh regions, including remote targets and signal slots.
  */
 std::unordered_set<const VarNode *>
 CollectGlobalWriteBufferVars(const PrimFunc &f) {
   std::unordered_set<const VarNode *> write_vars;
 
+  // Before device splitting, all ranks share the same region descriptors.
+  // Match by backing storage so views and preloads get the same decision.
+  const bool mesh =
+      f->attrs.defined() && f->attrs->dict.count("tl.distributed.mesh_shape");
+  std::unordered_set<const VarNode *> parameters;
+  if (mesh) {
+    for (const auto &entry : f->buffer_map)
+      parameters.insert(entry.second->data.get());
+  }
+  bool opaque =
+      !mesh || f->attrs->dict.count(tl::attr::kNonRestrictParams) ||
+      !f->GetAttr<Integer>(tirx::attr::kNoAlias).value_or(Integer(1))->value;
+  bool commrw = false;
   bool external_writes = false;
   PostOrderVisit(f->body, [&](const ObjectRef &n) {
+    if (const auto *bind = n.as<BindNode>())
+      opaque |= bind->var.dtype().is_handle();
     if (const auto *store = n.as<BufferStoreNode>()) {
       if (IsGlobalBufferVar(store->buffer->data)) {
         write_vars.insert(store->buffer->data.get());
@@ -59,8 +78,24 @@ CollectGlobalWriteBufferVars(const PrimFunc &f) {
         external_writes |=
             call->op.same_as(ascend_comm_wait_flag_impl()) ||
             call->op.same_as(ascend_ubmem_wait_until_local_impl()) ||
-            call->op.same_as(ascend_comm_read_impl()) ||
             op->name == "tl.distributed.mc2_wait";
+        commrw |= call->op.same_as(ascend_comm_read_impl()) ||
+                  call->op.same_as(ascend_comm_write_impl()) ||
+                  call->op.same_as(ascend_comm_write_value_impl()) ||
+                  call->op.same_as(ascend_comm_write_with_notify_impl());
+        if (mesh && op->name == "tl.distributed.region") {
+          const auto *data = call->args[0].as<VarNode>();
+          const auto *mask = call->args[3].as<IntImmNode>();
+          if (!parameters.count(data) || !mask)
+            opaque = true;
+          else if (mask->value & 2)
+            write_vars.insert(data);
+        }
+        if (mesh)
+          opaque |= call->op.same_as(builtin::call_extern()) ||
+                    op->name == "tl.ascend_control_store" ||
+                    op->name.find("tl.atomic_") == 0 ||
+                    op->name.find("tl.distributed.mc2_") == 0;
       }
       if (!call->op.same_as(ascend_copy_ubuf_to_gm()) &&
           !call->op.same_as(ascend_copy_matrix_cc_to_gm())) {
@@ -84,7 +119,7 @@ CollectGlobalWriteBufferVars(const PrimFunc &f) {
     }
   });
 
-  if (external_writes) {
+  if (external_writes || (commrw && opaque)) {
     PostOrderVisit(f->body, [&](const ObjectRef &n) {
       if (const auto *load = n.as<BufferLoadNode>()) {
         if (IsGlobalBufferVar(load->buffer->data))
@@ -141,10 +176,15 @@ private:
   }
 
   PrimExpr VisitExpr_(const CallNode *op) final {
-    // Taking an address is not a scalar load. In particular, control word
-    // loads and waits already select a bypass access explicitly.
-    if (op->op.same_as(tirx::builtin::address_of()))
+    // Keep the address base intact. Its indices can still load a DMA result.
+    if (op->op.same_as(tirx::builtin::address_of())) {
+      if (const auto *base = op->args[0].as<BufferLoadNode>()) {
+        PrimExpr addr = StmtExprMutator::VisitExpr_(base);
+        if (!addr.same_as(op->args[0]))
+          return Call(op->dtype, op->op, {addr}, op->annotations, op->span);
+      }
       return GetRef<PrimExpr>(op);
+    }
     return StmtExprMutator::VisitExpr_(op);
   }
 
@@ -155,7 +195,7 @@ private:
           << "ScalarDcacheBypass: predicated buffer load not implemented";
       // Replace with: ascend_read_gm_bypass_dcache(address_of(BufferLoad))
       return Call(op->dtype, ascend_read_gm_bypass_dcache(),
-                  {MakeAddressOf(GetRef<PrimExpr>(op))});
+                  {MakeAddressOf(StmtExprMutator::VisitExpr_(op))});
     }
     return StmtExprMutator::VisitExpr_(op);
   }
@@ -170,8 +210,8 @@ private:
       // Replace with:
       //   Evaluate(ascend_write_gm_bypass_dcache(address_of(BufferLoad),
       //                                           value))
-      auto addr =
-          MakeAddressOf(BufferLoad(op->buffer, op->indices, op->predicate));
+      auto addr = MakeAddressOf(
+          BufferLoad(op->buffer, {VisitExpr(op->indices[0])}, op->predicate));
       auto call = Call(DataType::Void(), ascend_write_gm_bypass_dcache(),
                        {addr, VisitExpr(op->value)});
       return Evaluate(call);

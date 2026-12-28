@@ -128,6 +128,39 @@ def test_transfer_lowering_stages():
     assert int(notify.args[4].args[0].args[1]) == 1 and int(notify.args[5]) == 12
 
 
+def test_guarded_wait_order():
+    @T.prim_func
+    def poll(flag: T.Tensor((8,), "uint64")):
+        with T.Kernel(2, mesh=(2,)) as (rank, bx):
+            if bx == 0:
+                T.wait_until(flag[0], 1, cond="eq", scope="window")
+                T.wait_until(flag[1], 2, cond="eq", scope="window")
+
+    prepared = prepare_distributed(tvm.IRModule({"poll": poll}))
+    expanded = ascend_transform.AscendExpandTeamOps()(prepared)
+    lowered = ascend_transform.AscendLowerComm()(expanded)
+
+    def get_guard(func):
+        guards = []
+
+        def collect_guard(node):
+            if isinstance(node, tirx.IfThenElse):
+                guards.append(node)
+
+        tirx.stmt_functor.post_order_visit(func.body, collect_guard)
+        (guard,) = guards
+        return guard
+
+    analyzer = tvm.arith.Analyzer()
+    original = get_guard(prepared["poll"])
+    for mod, name in ((expanded, COMM + "wait_flag"), (lowered, COMM + "wait_flag_impl")):
+        guard = get_guard(mod["poll"])
+        ir.assert_structural_equal(guard.condition, original.condition)
+        waits = [call for call in _calls(guard.then_case) if call.op.name == name]
+        assert [int(analyzer.simplify(call.args[0].args[1])) for call in waits] == [0, 1]
+        assert [int(call.args[1]) for call in waits] == [1, 2]
+
+
 def test_wait_lowering_stages():
     @T.prim_func
     def wait(F: T.Tensor((2, 8), "uint64"), C: T.Tensor((4,), "uint32")):
