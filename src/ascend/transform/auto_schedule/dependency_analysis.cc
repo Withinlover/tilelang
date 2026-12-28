@@ -41,6 +41,8 @@
 #include <tvm/tirx/stmt_functor.h>
 
 #include "ascend/layout/ascend_layouts.h"
+#include "ascend/op/builtin.h"
+#include "op/builtin.h"
 #include "support/check.h"
 #include "transform/common/attr.h"
 #include "transform/common/constr_visitor.h"
@@ -60,6 +62,9 @@ using CoveredDependencyMap =
 struct TaskMemoryOrderInfo {
   bool is_acquire{false};
   bool is_release{false};
+  bool is_progress_poll{false};
+  bool is_progress_publish{false};
+  bool has_remote_read{false};
 };
 
 static TaskMemoryOrderInfo InspectTaskMemoryOrder(const TaskNode *task) {
@@ -75,6 +80,33 @@ static TaskMemoryOrderInfo InspectTaskMemoryOrder(const TaskNode *task) {
             info.is_acquire = true;
           } else if (code->value == 2) {
             info.is_release = true;
+          }
+        }
+      }
+      if (const auto *op_node = op->op.as<OpNode>()) {
+        const std::string &op_name = op_node->name;
+        if (op->op.same_as(ascend_ubmem_wait_until_local()) ||
+            op->op.same_as(ascend_ubmem_wait_until_local_impl()) ||
+            op->op.same_as(ascend_team_wait()) ||
+            op->op.same_as(ascend_comm_wait_flag()) ||
+            op->op.same_as(ascend_comm_wait_flag_impl())) {
+          info.is_progress_poll = true;
+        } else if (op->op.same_as(ascend_control_store()) ||
+                   op->op.same_as(ascend_set_atomic()) ||
+                   op->op.same_as(atomic_add_elem_op()) ||
+                   op_name == "tl.tileop.atomicadd") {
+          info.is_progress_publish = true;
+        }
+        if (op_name == "tl.distributed.v3_pull") {
+          info.has_remote_read = true;
+        } else if (op_name == "tl.distributed.remote" && !op->args.empty()) {
+          static const Op &region_op = region();
+          if (const auto *reg = op->args[0].as<CallNode>();
+              reg && reg->op.same_as(region_op) && reg->args.size() >= 2) {
+            if (const auto *access = reg->args[1].as<IntImmNode>();
+                access && (access->value & 1) != 0) {
+              info.has_remote_read = true;
+            }
           }
         }
       }
@@ -492,20 +524,49 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
       consider(accesses[i].writes, accesses[j].writes);
       consider(accesses[i].reads, accesses[j].writes);
 
-      // One-way Acquire / Release boundaries (same-iteration program order i <
-      // j).
+      // One-way Acquire / Release and progress ordering boundaries
+      // (same-iteration program order i < j).
       if (i < j) {
-        // Acquire: wait_until orders subsequent GM reads without blocking
-        // earlier prefetches.
+        // Keep progress polls before their acquire DSB and release DSBs before
+        // their publication ops even when AutoSchedule is free to reorder.
         for (TaskNode *lhs_task : accesses[i].tasks) {
-          if (!order_info[lhs_task].is_acquire)
-            continue;
-          for (const RegionAccess &rhs : accesses[j].reads) {
-            if (!IsGlobalBuffer(rhs.region->buffer))
-              continue;
-            if (order_info[rhs.task].is_acquire)
-              continue;
-            add_pair(ffi::Optional<Var>(), /*distance=*/0, lhs_task, rhs.task);
+          const TaskMemoryOrderInfo &lhs_info = order_info[lhs_task];
+          if (lhs_info.is_progress_poll) {
+            for (TaskNode *rhs_task : accesses[j].tasks) {
+              if (order_info[rhs_task].is_acquire) {
+                add_pair(ffi::Optional<Var>(), /*distance=*/0, lhs_task,
+                         rhs_task);
+              }
+            }
+          }
+          if (lhs_info.is_acquire) {
+            for (const RegionAccess &rhs : accesses[j].reads) {
+              if (!IsGlobalBuffer(rhs.region->buffer))
+                continue;
+              if (order_info[rhs.task].is_acquire)
+                continue;
+              add_pair(ffi::Optional<Var>(), /*distance=*/0, lhs_task,
+                       rhs.task);
+            }
+            for (TaskNode *rhs_task : accesses[j].tasks) {
+              const TaskMemoryOrderInfo &rhs_info = order_info[rhs_task];
+              if (!rhs_info.is_acquire &&
+                  (rhs_info.has_remote_read || rhs_info.is_release ||
+                   rhs_info.is_progress_poll || rhs_info.is_progress_publish)) {
+                add_pair(ffi::Optional<Var>(), /*distance=*/0, lhs_task,
+                         rhs_task);
+              }
+            }
+          }
+          if (lhs_info.is_release) {
+            for (TaskNode *rhs_task : accesses[j].tasks) {
+              const TaskMemoryOrderInfo &rhs_info = order_info[rhs_task];
+              if (rhs_info.is_progress_publish || rhs_info.is_progress_poll ||
+                  rhs_info.is_acquire || rhs_info.is_release) {
+                add_pair(ffi::Optional<Var>(), /*distance=*/0, lhs_task,
+                         rhs_task);
+              }
+            }
           }
         }
         // Release: atomic_store/atomic_add(release) waits for earlier GM writes

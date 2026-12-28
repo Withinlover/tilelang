@@ -1265,15 +1265,17 @@ private:
           {sync_point_id, {sync_points_[sync_point_id].edge}});
     }
 
+    const bool require_wraparound = loop != nullptr;
     for (size_t i = 0; i < child_sync_points.size(); ++i) {
       for (size_t j = i + 1; j < child_sync_points.size(); ++j) {
-        RecordReusablePairs(
-            child_sync_points[i], child_sync_points[j], result.closure,
-            /*allow_cross_iter=*/true, /*allow_mixed_iter=*/false);
+        RecordReusablePairs(child_sync_points[i], child_sync_points[j],
+                            result.closure,
+                            /*allow_cross_iter=*/true,
+                            /*allow_mixed_iter=*/false, require_wraparound);
       }
       RecordReusablePairs(child_sync_points[i], local_points, result.closure,
                           /*allow_cross_iter=*/false,
-                          /*allow_mixed_iter=*/false);
+                          /*allow_mixed_iter=*/false, require_wraparound);
       result.visible_sync_points.insert(result.visible_sync_points.end(),
                                         child_sync_points[i].begin(),
                                         child_sync_points[i].end());
@@ -1282,7 +1284,8 @@ private:
     // Mixed same/cross-iteration reuse is checked only at the collection level
     // where both points still have the same ring context.
     RecordReusablePairs(local_points, local_points, result.closure,
-                        /*allow_cross_iter=*/false, /*allow_mixed_iter=*/true);
+                        /*allow_cross_iter=*/false, /*allow_mixed_iter=*/true,
+                        require_wraparound);
     result.visible_sync_points.insert(result.visible_sync_points.end(),
                                       local_points.begin(), local_points.end());
     RecordLifetimeOrder(task_site_ids, loop, result.closure);
@@ -1885,7 +1888,7 @@ private:
 
   bool CanReuse(const VisibleSyncPoint &lhs, const VisibleSyncPoint &rhs,
                 const DepClosure &closure, bool allow_cross_iter,
-                bool allow_mixed_iter) const {
+                bool allow_mixed_iter, bool require_wraparound) const {
     const SyncPoint &lhs_sync = sync_points_[lhs.sync_point_id];
     const SyncPoint &rhs_sync = sync_points_[rhs.sync_point_id];
     if (!site_registry_.UsesFlag(lhs_sync) ||
@@ -1947,9 +1950,11 @@ private:
       bool current_rhs_before;
       if (!lhs_cross_iter) {
         current_lhs_before = closure.HasEdge(lhs_edge.dst, rhs_edge.src, 0) &&
-                             closure.HasEdge(rhs_edge.dst, lhs_edge.src, 1);
+                             (!require_wraparound ||
+                              closure.HasEdge(rhs_edge.dst, lhs_edge.src, 1));
         current_rhs_before = closure.HasEdge(rhs_edge.dst, lhs_edge.src, 0) &&
-                             closure.HasEdge(lhs_edge.dst, rhs_edge.src, 1);
+                             (!require_wraparound ||
+                              closure.HasEdge(lhs_edge.dst, rhs_edge.src, 1));
       } else {
         if (!allow_cross_iter)
           return false;
@@ -1996,13 +2001,14 @@ private:
   void RecordReusablePairs(const std::vector<VisibleSyncPoint> &lhs_points,
                            const std::vector<VisibleSyncPoint> &rhs_points,
                            const DepClosure &closure, bool allow_cross_iter,
-                           bool allow_mixed_iter) {
+                           bool allow_mixed_iter, bool require_wraparound) {
     for (const VisibleSyncPoint &lhs_visible : lhs_points) {
       for (const VisibleSyncPoint &rhs_visible : rhs_points) {
         size_t lhs = lhs_visible.sync_point_id;
         size_t rhs = rhs_visible.sync_point_id;
-        if (lhs == rhs || !CanReuse(lhs_visible, rhs_visible, closure,
-                                    allow_cross_iter, allow_mixed_iter)) {
+        if (lhs == rhs ||
+            !CanReuse(lhs_visible, rhs_visible, closure, allow_cross_iter,
+                      allow_mixed_iter, require_wraparound)) {
           continue;
         }
         reusable_pairs_.emplace(std::min(lhs, rhs), std::max(lhs, rhs));
@@ -3471,28 +3477,53 @@ SBlock InsertKernelSync(const Stmt &kernel_body, ScheduledTIR scheduled_tir) {
   flag_allocator.Plan();
 
   // Terminal acquire fences.  A window/device-scope poll must order every
-  // later MTE2 load, but the acquire boundary in AnalyzeDependencies only
-  // pairs it with tasks whose global read the memory detector recorded.
-  // Remote descriptors (tl.distributed.remote) are never recorded, so an MTE2
-  // pull can still sit between the poll and the first covered endpoint, and
-  // any other outgoing edge would otherwise suppress this fence.  Emit an
-  // adjacent producer-pipe -> MTE2 self-fence for every acquire task; a
-  // redundant pair is cheaper than a lost acquire edge.
+  // later MTE2 load.  AnalyzeDependencies pairs an acquire task with later
+  // local and remote GM reads (including v3_pull), so a same-core
+  // producer-pipe -> MTE2 SyncPoint originating directly from the acquire task
+  // whose active-epoch domain covers the task already orders all subsequent
+  // MTE2 loads on that core.  Only emit an adjacent producer-pipe -> MTE2
+  // self-fence on cores without such a covering edge (e.g. trailing polls with
+  // no local or remote MTE2 consumer).
   for (TaskNode *task : tasks) {
     if (!IsAcquireTask(task))
       continue;
     const std::string producer_pipe = GetResourcePipeName(task->GetPipeMask());
     const std::string hard_event = GetHardEvent(producer_pipe, "MTE2");
+    const ConstrSet task_ctx = task->GetContextBeforeConditionGuards();
+    const PrimExpr task_guard = task->GetConditionGuard();
     for (CoreMask core : analyzer.SiteRegistry().Cores()) {
       if (!HasCore(task->GetCoreMask(), core))
+        continue;
+      bool covered = false;
+      for (const SyncPoint &point : analyzer.SyncPoints()) {
+        if (point.has_planned_actions || point.edge.distance != 0)
+          continue;
+        const SyncInsertionSite &src = analyzer.SiteRegistry().Src(point);
+        const SyncInsertionSite &dst = analyzer.SiteRegistry().Dst(point);
+        if (src.path_begin != task || src.path_end != task ||
+            src.core != core || dst.core != core || src.pipe != producer_pipe ||
+            dst.pipe != "MTE2") {
+          continue;
+        }
+        const PrimExpr &src_domain_guard =
+            analyzer.SiteRegistry().Domain(src).active_guard;
+        const PrimExpr &dst_domain_guard =
+            analyzer.SiteRegistry().Domain(dst).active_guard;
+        if (GuardImplies(task_guard, src_domain_guard, task_ctx) &&
+            GuardImplies(task_guard, dst_domain_guard, task_ctx)) {
+          covered = true;
+          break;
+        }
+      }
+      if (covered)
         continue;
       const std::string domain = std::to_string(core) + ":" + hard_event;
       const int base_id = flag_allocator.ReserveExtraIds(domain, 1);
       const PrimExpr event_id = IntImm(DataType::Int(32), base_id);
       InsertStatement(task, MakeAscendSetFlag(hard_event, event_id),
-                      /*at_beginning=*/false, core);
+                      /*at_beginning=*/false, core, task_guard);
       InsertStatement(task, MakeAscendWaitFlag(hard_event, event_id),
-                      /*at_beginning=*/false, core);
+                      /*at_beginning=*/false, core, task_guard);
     }
   }
 

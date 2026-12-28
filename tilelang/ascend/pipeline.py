@@ -149,14 +149,20 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
         if sched_names:
             sched_all = len(sched_names) == len(mod.functions)
             sched = mod if sched_all else IRModule({gv: f for gv, f in mod.functions.items() if gv.name_hint in sched_names})
-            # Snapshot distributed kernels before stripping handoffs so a kernel
-            # whose synchronization is entirely removed can be restored below.
+            # Snapshot kernels with compiler-emitted progress handoffs before
+            # stripping so any kernel whose synchronization is entirely removed
+            # can be restored below.
+            handoff_names = {
+                gv.name_hint
+                for gv, f in sched.functions.items()
+                if isinstance(f, tirx.PrimFunc) and has_progress_handoff(f)
+            }
             manual_snapshot = {
                 gv.name_hint: f
                 for gv, f in sched.functions.items()
-                if isinstance(f, tirx.PrimFunc) and gv.name_hint in auto_sync_names
+                if isinstance(f, tirx.PrimFunc) and gv.name_hint in handoff_names
             }
-            if auto_sync_names:
+            if handoff_names:
                 sched = strip_progress_handoffs(sched)
             sched = ascend_transform.NormalizeControlFlowForSchedule()(sched)
             sched = ascend_transform.NormalizeConflictHints()(sched)
@@ -175,13 +181,12 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
             if manual_snapshot:
                 # Safety net: restore the manual form if progress handoffs were
                 # stripped and InsertSync emitted zero synchronization ops
-                # (e.g. a trailing window-scope poll with no local consumer).
+                # (e.g. a trailing window/device-scope poll with no consumer).
                 reverted = {
                     gv.name_hint
                     for gv, func in sched.functions.items()
                     if isinstance(func, tirx.PrimFunc)
                     and gv.name_hint in manual_snapshot
-                    and has_progress_handoff(manual_snapshot[gv.name_hint])
                     and not has_any_sync_op(func)
                 }
                 for name in sorted(reverted):
@@ -189,8 +194,8 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
                     sched.update({gvar: manual_snapshot[name]})
                     auto_sync_names.discard(name)
                     logging.getLogger(__name__).warning(
-                        "InsertSync: kernel %s lost all synchronization under "
-                        "automatic distributed sync; falling back to its manual form",
+                        "InsertSync: kernel %s lost all synchronization after "
+                        "stripping progress handoffs; falling back to its manual form",
                         name,
                     )
 

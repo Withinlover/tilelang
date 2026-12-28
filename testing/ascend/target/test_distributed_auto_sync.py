@@ -123,6 +123,8 @@ def test_default_acquire_orders_subsequent_gm_read():
         < body.index("PIPE_S, PIPE_MTE2")
         < body.index("Act")
     )
+    assert body.count("asc_sync_notify(PIPE_S, PIPE_MTE2") == 1
+    assert body.count("asc_sync_wait(PIPE_S, PIPE_MTE2") == 1
 
 
 def test_release_atomic_store_auto_inserts_mte3_s():
@@ -301,3 +303,110 @@ def test_staged_reads_war_sync_at_commit_not_between_reads():
     wait_mte2_s = body.index("asc_sync_wait(PIPE_MTE2, PIPE_S")
     notify_s_mte2 = body.index("asc_sync_notify(PIPE_S, PIPE_MTE2", drain_pos)
     assert second_read < wait_mte2_s < commit_pos < drain_pos < notify_s_mte2
+
+
+def test_unrolled_acquire_no_duplicate_fence():
+    @T.prim_func
+    def copy_ready(
+        Ready: T.Tensor((16,), "uint64"),
+        X: T.Tensor((16, 16), "int32"),
+        Y: T.Tensor((16, 16), "int32"),
+    ):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            tile = T.alloc_shared((16,), "int32")
+            for i in T.unroll(15, explicit=True):
+                T.wait_until(Ready[i], 1, cond="eq", scope="window")
+                T.copy(X[i, :], tile)
+                T.copy(tile, Y[i, :])
+
+    a = export_source(copy_ready, backend="aiv_comm")
+    body = _kernel_body(a.source)
+    assert "#define TL_V3_SYNC_MANAGED 1" in a.source
+    assert "PIPE_ALL" not in a.source
+    # Each of the 15 unrolled wait_until calls emits exactly one S->MTE2 edge
+    # (8 stay on physical event flags, 7 spill to PIPE_S/PIPE_MTE2 mutex slots),
+    # while serialized top-level MTE2<->MTE3 edges reuse a single flag id.
+    s_mte2_signals = body.count("asc_sync_notify(PIPE_S, PIPE_MTE2") + len(
+        re.findall(r"asc_lock\(PIPE_S,\s*\d+,\s*ASC_LOCK_NON_BLOCK\)", body)
+    )
+    assert s_mte2_signals == 15
+    assert "asc_lock(PIPE_MTE3" not in body
+
+
+def test_acquire_orders_remote_pull_without_duplicate_fence():
+    WIDTH = 64
+
+    @T.prim_func
+    def wait_pull_copy(
+        Ready: T.Tensor((1,), "uint64"),
+        X: T.Tensor((WIDTH,), "float32"),
+        Y: T.Tensor((WIDTH,), "float32"),
+        Out: T.Tensor((2, WIDTH), "float32"),
+    ):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            remote_ub = T.alloc_shared((WIDTH,), "float32")
+            local_ub = T.alloc_shared((WIDTH,), "float32")
+            T.wait_until(Ready[0], 1, cond="eq", scope="window")
+            T.copy(T.remote(X[:], peer=1 - rank), remote_ub)
+            T.copy(Y[:], local_ub)
+            T.copy(remote_ub, Out[0, :])
+            T.copy(local_ub, Out[1, :])
+
+    a = export_source(wait_pull_copy, backend="aiv_comm")
+    body = _kernel_body(a.source)
+    assert "#define TL_V3_SYNC_MANAGED 1" in a.source
+    assert not _has_event7(a.source)
+    assert body.count("asc_sync_notify(PIPE_S, PIPE_MTE2") == 1
+    assert body.count("asc_sync_wait(PIPE_S, PIPE_MTE2") == 1
+    assert (
+        body.index("tl_commrw::wait_flag(")
+        < body.index("asc_sync_data_barrier(DSB_DDR)")
+        < body.index("asc_sync_notify(PIPE_S, PIPE_MTE2")
+        < body.index("asc_sync_wait(PIPE_S, PIPE_MTE2")
+        < body.index(".Pull(")
+        < body.index("Y")
+    )
+
+
+def test_non_mesh_device_wait_no_duplicate_sync():
+    @T.prim_func
+    def poll(Ready: T.Tensor((8,), "uint32")):
+        with T.Kernel(1):
+            T.wait_until(Ready[0], 1, scope="device")
+
+    src = tilelang.lower(poll, target="ascend", runtime_only=True).kernel_source
+    body = _kernel_body(src)
+    assert not _has_event7(src)
+    assert body.count("asc_sync_notify(PIPE_S, PIPE_MTE2") == 1
+    assert body.count("asc_sync_wait(PIPE_S, PIPE_MTE2") == 1
+    assert (
+        body.index("tl_ubmem::wait_until_local(")
+        < body.index("asc_sync_data_barrier(DSB_DDR)")
+        < body.index("asc_sync_notify(PIPE_S, PIPE_MTE2")
+        < body.index("asc_sync_wait(PIPE_S, PIPE_MTE2")
+    )
+
+    @T.prim_func
+    def poll_and_copy(
+        Ready: T.Tensor((8,), "uint32"),
+        X: T.Tensor((16,), "int32"),
+        Y: T.Tensor((16,), "int32"),
+    ):
+        with T.Kernel(1):
+            tile = T.alloc_shared((16,), "int32")
+            T.wait_until(Ready[0], 1, scope="device")
+            T.copy(X[:], tile)
+            T.copy(tile, Y[:])
+
+    src2 = tilelang.lower(poll_and_copy, target="ascend", runtime_only=True).kernel_source
+    body2 = _kernel_body(src2)
+    assert not _has_event7(src2)
+    assert body2.count("asc_sync_notify(PIPE_S, PIPE_MTE2") == 1
+    assert body2.count("asc_sync_wait(PIPE_S, PIPE_MTE2") == 1
+    assert (
+        body2.index("tl_ubmem::wait_until_local(")
+        < body2.index("asc_sync_data_barrier(DSB_DDR)")
+        < body2.index("asc_sync_notify(PIPE_S, PIPE_MTE2")
+        < body2.index("asc_sync_wait(PIPE_S, PIPE_MTE2")
+        < body2.index("X")
+    )

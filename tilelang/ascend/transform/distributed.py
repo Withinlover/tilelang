@@ -322,9 +322,7 @@ def mark_distributed(func, _mod, _ctx):
 
 @tirx.transform.prim_func_pass(opt_level=0, name="tl.StripProgressHandoffs")
 def strip_progress_handoffs(func, _mod, _ctx):
-    """Remove hardcoded event-7 progress handoffs on distributed kernels when InsertSync owns synchronization."""
-    if not preserves_order(func):
-        return func
+    """Remove hardcoded event-7 progress handoffs when InsertSync owns synchronization."""
 
     def rewrite(stmt):
         if isinstance(stmt, tirx.Evaluate) and isinstance(stmt.value, tirx.Call):
