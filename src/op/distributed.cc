@@ -13,11 +13,11 @@ using tirx::TScriptPrinterName;
 
 // Communication operations describe observable effects even if the result or
 // payload is empty. Be conservative about descriptor motion.
-#define TL_DIST_OP(Name, Arity, Effect)                                         \
-  TVM_REGISTER_OP("tl.distributed." Name)                                       \
-      .set_attr<TScriptPrinterName>("TScriptPrinterName", "ascend_dist_" Name)   \
-      .set_num_inputs(Arity)                                                    \
-      .set_attr<TCallEffectKind>("TCallEffectKind",                             \
+#define TL_DIST_OP(Name, Arity, Effect)                                        \
+  TVM_REGISTER_OP("tl.distributed." Name)                                      \
+      .set_attr<TScriptPrinterName>("TScriptPrinterName", "ascend_dist_" Name) \
+      .set_num_inputs(Arity)                                                   \
+      .set_attr<TCallEffectKind>("TCallEffectKind",                            \
                                  Integer(CallEffectKind::Effect))
 
 TL_DIST_OP("rank", 0, kPure);
@@ -45,7 +45,8 @@ TL_DIST_OP("ccu_wait_peer", 2, kOpaque);
 TL_DIST_OP("ccu_send_value", 3, kOpaque);
 TL_DIST_OP("ccu_recv_value", 2, kOpaque);
 
-// Native CCU API. Resource bindings and control scopes survive until CCU lowering.
+// Native CCU API. Resource bindings and control scopes survive until CCU
+// lowering.
 TL_DIST_OP("ccu_raw_Variable", -1, kOpaque);
 TL_DIST_OP("ccu_raw_Address", 1, kOpaque);
 TL_DIST_OP("ccu_raw_Event", 0, kOpaque);
@@ -89,8 +90,10 @@ TL_DIST_OP("mc2_all_gather", 7, kOpaque);
 TL_DIST_OP("mc2_all_reduce", 8, kOpaque);
 TL_DIST_OP("mc2_reduce_scatter", 8, kOpaque);
 TL_DIST_OP("mc2_all_to_all", 7, kOpaque);
-TL_DIST_OP("mc2_all_to_all_varlen", 9, kOpaque); // src, dst, four tables, ranks, repeat, commit
-TL_DIST_OP("mc2_all_to_all_v_write", 7, kOpaque); // src, two tables, offset, size, ranks, commit
+TL_DIST_OP("mc2_all_to_all_varlen", 9,
+           kOpaque); // src, dst, four tables, ranks, repeat, commit
+TL_DIST_OP("mc2_all_to_all_v_write", 7,
+           kOpaque); // src, two tables, offset, size, ranks, commit
 TL_DIST_OP("mc2_commit", 1, kOpaque);
 TL_DIST_OP("mc2_wait", 1, kOpaque);
 
