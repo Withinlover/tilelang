@@ -10,10 +10,14 @@ from __future__ import annotations
 from threading import RLock
 
 from ._context import CommContext
+from .ccu import CcuContext, CcuGroup, compile_ccu
 from ._mesh import InitConfig, MeshBuffer, MeshWork, _OwnedCommRuntime
 from ._rank import BoundWindow, CommRW, Mc2Config, RankWork, _BoundCommRuntime
 
 __all__ = [
+    "CcuContext",
+    "CcuGroup",
+    "compile_ccu",
     "CommContext",
     "CommRW",
     "InitConfig",

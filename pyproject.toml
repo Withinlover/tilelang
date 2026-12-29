@@ -137,6 +137,8 @@ include = [
     "src/**",
     "cmake/**",
     "tilelang/ascend/distributed/*.cpp",
+    "tilelang/ascend/distributed/ccu/*.cpp",
+    "tilelang/ascend/distributed/ccu/*.hpp",
     # The vendored 3rdparty contents in sdist should be same as wheel.
     # Need full TVM to build from source.
     "3rdparty/tvm",
