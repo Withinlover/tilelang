@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes as C
+from collections import OrderedDict
 from dataclasses import dataclass
 from math import prod
 from pathlib import Path
@@ -30,6 +31,9 @@ from ._runtime import (
     _Native,
     _devices,
 )
+
+# Bound the number of resident window tables per device.
+_AIV_RECORD_SLOTS = 4
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -127,6 +131,8 @@ class _OwnedCommRuntime:
         self._resources = set()
         self._arena = {}
         self._allocations = []
+        self._aiv_cache = OrderedDict()
+        self._free_aiv_records = []
         self._kernels = {}
         self._loaded = []
         self._streams, self._comms = [], []
@@ -207,7 +213,11 @@ class _OwnedCommRuntime:
             self._init_group(self._mc2_comms, self.mc2_engine)
         suffix = _ctp_bytes(size, self.lanes) if "ub_ctp" in self.protocols else 0
         self._record_bytes = n.record_size(size) + suffix
-        self._records = self._allocate_records(mc2=self._ccu_window or self.mc2_engine is not None)
+        if self._ccu_window or self.mc2_engine is not None:
+            # MC2 rewrites the mesh table and per-block counters on every launch.
+            self._mc2_records = self._allocate_records(mc2=True)
+        else:
+            self._free_aiv_records.append(self._allocate_records(mc2=False))
 
     def _connect_windows(self):
         n, size = self._n, self.size
@@ -247,17 +257,18 @@ class _OwnedCommRuntime:
             raise MemoryError("Requested arena exceeds HCCL window capacity")
 
     def _allocate_records(self, *, mc2):
-        # A context has one outstanding launch. The same mesh table can serve
-        # both ABIs with an optional MC2 header and per-block counters.
         extra = _mc2_extra(32, len(self.devices), 8 if self._ccu_window else 0) if mc2 else 0
-        records = tuple(self._allocate(dev, self._record_bytes + extra) for dev in self.devices)
-        if mc2:
-            records = tuple(p + _MC2_PREFIX for p in records)
-        if "ub_ctp" in self.protocols:
-            for dev, ptr, window in zip(self.devices, records, self._windows):
-                self._n.device(dev)
+        records = []
+        for rank, dev in enumerate(self.devices):
+            ptr = self._allocate(dev, self._record_bytes + extra)
+            if mc2:
+                ptr += _MC2_PREFIX
+            if "ub_ctp" in self.protocols:
+                # Populate the channel table while _allocate's device is still current.
+                window = self._windows[rank]
                 _write_ctp(self._n, ptr, window[3], window[-1] if len(window) == 5 else window[2], window[0])
-        return records
+            records.append(ptr)
+        return tuple(records)
 
     def _collective(self, kernel):
         window = bool(kernel.write_tasks)
@@ -375,6 +386,37 @@ class _OwnedCommRuntime:
         self._kernels[kernel] = tuple(handles)
         return self._kernels[kernel]
 
+    def _write_window_record(self, kernel, order, rank, record):
+        self._n.device(self.devices[rank])
+        regions = []
+        for i in kernel.window_params:
+            buf = order[i]
+            mapped = ()
+            if kernel.device_params[i] in kernel._remote:
+                mapped = tuple(base + buf._offset for base in self._windows[rank][2])
+            regions.append((i, buf._pointers[rank], buf.nbytes, mapped, buf._signal))
+        _write_rank_record(self._n, record, kernel, rank, self.size, regions)
+
+    def _aiv_records(self, kernel, order):
+        # Only the buffers in the window table affect its contents. Their addresses and signal tags are fixed.
+        key = (kernel, tuple(order[i] for i in kernel.window_params))
+        records = self._aiv_cache.get(key)
+        if records is not None:
+            self._aiv_cache.move_to_end(key)
+            return records
+
+        if self._free_aiv_records:
+            records = self._free_aiv_records.pop()
+        elif len(self._aiv_cache) == _AIV_RECORD_SLOTS:
+            # launch() requires an idle context, so the oldest slot is safe to overwrite.
+            _, records = self._aiv_cache.popitem(last=False)
+        else:
+            records = self._allocate_records(mc2=False)
+        for rank, record in enumerate(records):
+            self._write_window_record(kernel, order, rank, record)
+        self._aiv_cache[key] = records
+        return records
+
     def launch(self, kernel: AivCommKernel, args, stream):
         if stream is not None:
             raise ValueError("The standalone context owns its streams")
@@ -406,7 +448,6 @@ class _OwnedCommRuntime:
             buffers = [b for b in args if isinstance(b, MeshBuffer)]
             if len(set(buffers)) != len(buffers):
                 raise ValueError("Aliased arguments are not supported by the standalone launcher")
-            size = len(self.devices)
             order = tuple(bindings[name] for name in kernel.device_params)
             if "ub_ctp" in kernel.protocols and any(order[i]._offset is None for i in kernel.window_params):
                 raise ValueError("CTP communication regions require registered windows")
@@ -419,33 +460,27 @@ class _OwnedCommRuntime:
             work = MeshWork(self)
             try:
                 fns = self._prepare(kernel)
-                plans = self._collective(kernel) if mc2 else None
-                # The AIV host wrapper reorders DSL arguments. MC2 submits the device ABI directly.
-                launch_args = order if mc2 else args
-                arguments = []
-                for rank, (dev, _) in enumerate(self._streams):
-                    self._n.device(dev)
-                    regions = []
-                    for i in kernel.window_params:
-                        buf = order[i]
-                        mapped = ()
-                        if kernel.device_params[i] in kernel._remote:
-                            mapped = tuple(base + buf._offset for base in self._windows[rank][2])
-                        regions.append((i, buf._pointers[rank], buf.nbytes, mapped, buf._signal))
-                    _write_rank_record(self._n, self._records[rank], kernel, rank, size, regions)
-                    pointers = tuple(b._pointers[rank] if isinstance(b, MeshBuffer) else b for b in launch_args)
-                    record = self._records[rank]
-                    if mc2:
+                if mc2:
+                    plans = self._collective(kernel)
+                    arguments = []
+                    for rank, record in enumerate(self._mc2_records):
+                        self._write_window_record(kernel, order, rank, record)
+                        pointers = tuple(b._pointers[rank] if isinstance(b, MeshBuffer) else b for b in order)
                         record -= _MC2_PREFIX
                         _write_mc2_record(self._n, record, self._record_bytes, kernel, pointers, *plans[rank])
-                    arguments.append((pointers, record))
+                        arguments.append((pointers, record))
+                else:
+                    records = self._aiv_records(kernel, order)
+                    # The AIV host wrapper takes this launch's pointers in DSL order.
+                    rank_args = zip(*(buf._pointers for buf in args), strict=True)
+                    arguments = zip(rank_args, records, strict=True)
                 self._work = work
-                for rank, (dev, stream) in enumerate(self._streams):
+                for rank, (pointers, record) in enumerate(arguments):
+                    dev, stream = self._streams[rank]
                     self._n.device(dev)
                     if mc2:
                         service = self._services[rank, bool(kernel.write_tasks)]
                         self._workers[rank].submit(service.start, plans[rank][0]).result()
-                    pointers, record = arguments[rank]
                     self.ranks[rank].submit(kernel, stream, pointers, record, fns[rank] if mc2 else None)
             except Exception as exc:
                 self._poisoned = True
@@ -502,6 +537,9 @@ class _OwnedCommRuntime:
                     self._poisoned = True
                     raise
             self._resources.remove(buf)
+            for kernel, windows in tuple(self._aiv_cache):
+                if buf in windows:
+                    self._free_aiv_records.append(self._aiv_cache.pop((kernel, windows)))
 
     def _free_until(self, start):
         while len(self._allocations) > start:
@@ -547,5 +585,7 @@ class _OwnedCommRuntime:
                 self._initialized = False
             self._resources.clear()
             self._arena.clear()
+            self._aiv_cache.clear()
+            self._free_aiv_records.clear()
             self._kernels.clear()
             self._closed = True

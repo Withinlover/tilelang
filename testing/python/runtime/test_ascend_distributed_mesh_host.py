@@ -331,6 +331,49 @@ def test_window_address_and_real_device_parameter_order(live):
     assert dist.alloc_window((8,), "int32", ctx=ctx)._offset == 0
 
 
+def test_aiv_record_reuse_with_new_local_buffers(live):
+    ctx, fake = live
+    spec = kernel(fake)
+    # Only source appears in the window table, at index 1 in device order.
+    k = replace(
+        spec,
+        device_params=("out", "source", "weight"),
+        window_params=(1,),
+        _parameters=(*spec._parameters, ("weight", (8,), "int32")),
+    )
+    src = dist.alloc_window((8,), "int32", ctx=ctx)
+    for _ in range(3):
+        out = dist.alloc_local((8,), "int32", ctx=ctx)
+        weight = dist.alloc_local((8,), "int32", ctx=ctx)
+        dist.wait(k(src, out, weight, ctx=ctx))
+        submits = [c[2] for c in fake.calls if c[0] == "submit"][-2:]
+        assert [args[:-1] for args in submits] == list(zip(src._pointers, out._pointers, weight._pointers))
+        dist.close(out)
+        dist.close(weight)
+    assert sum(c[0] == "record" for c in fake.calls) == 2
+
+
+def test_aiv_record_reuse_and_window_close(live):
+    ctx, fake = live
+    k = kernel(fake)
+    src = dist.alloc_window((8,), "int32", ctx=ctx)
+    out = dist.alloc_local((8,), "int32", ctx=ctx)
+    dist.wait(k(src, out, ctx=ctx))
+    src.copy_from(0, np.ones(8, np.int32))
+    dist.wait(k(src, out, ctx=ctx))
+    assert sum(c[0] == "record" for c in fake.calls) == 2
+
+    dist.close(src)
+    replacement = dist.alloc_window((8,), "int32", ctx=ctx)
+    assert replacement._pointers == src._pointers
+    with pytest.raises(ValueError, match="live allocation"):
+        k(src, out, ctx=ctx)
+    dist.wait(k(replacement, out, ctx=ctx))
+    assert sum(c[0] == "record" for c in fake.calls) == 4
+    submits = [c[2] for c in fake.calls if c[0] == "submit"]
+    assert submits == submits[:2] * 3  # Refill the released slots at the same addresses.
+
+
 def test_preflight_refusals(live):
     ctx, fake = live
     with pytest.raises(TypeError, match="dtype"):
@@ -482,5 +525,13 @@ def test_standalone_ctp_lanes(ctp_mesh):
     x = dist.alloc_window((8,), "int32", ctx=ctx)
     y = dist.alloc_window((8,), "int32", ctx=ctx)
     spec = replace(kernel(fake), blocks=32, lanes=32, protocols=("ub_ctp",), _mixed=False)
-    dist.wait(spec(x, y, ctx=ctx))
-    assert sum(call[0] == "submit" for call in fake.calls) == 2
+    for src, dst in [(x, y), (y, x)] * 2:
+        dist.wait(spec(src, dst, ctx=ctx))
+    assert len(tables) == 4
+    assert sum(c[0] == "record" for c in fake.calls) == 4
+    submits = [c[2] for c in fake.calls if c[0] == "submit"]
+    assert submits == submits[:4] * 2
+    for rank in range(2):
+        assert submits[rank][:2] == (x._pointers[rank], y._pointers[rank])
+        assert submits[rank + 2][:2] == (y._pointers[rank], x._pointers[rank])
+        assert submits[rank][-1] != submits[rank + 2][-1]
