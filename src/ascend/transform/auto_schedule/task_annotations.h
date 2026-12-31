@@ -90,6 +90,26 @@ inline std::optional<int> GetTaskSubcore(const Stmt &stmt) {
   return std::nullopt;
 }
 
+inline std::optional<CoreMask> GetTaskPinnedCoreMask(const Stmt &stmt) {
+  const auto *marker = stmt.as<AttrStmtNode>();
+  if (!marker)
+    return std::nullopt;
+  auto metadata = task_metadata_detail::CopyTaskMetadata(marker->node);
+  if (auto value = metadata.Get("pinned_core_mask")) {
+    const auto *imm = task_metadata_detail::RequireConstantTaskMetadataInt(
+        value.value(), "pinned_core_mask");
+    ICHECK_GT(imm->value, 0)
+        << "T.Task pinned_core_mask must select at least one Ascend core";
+    ICHECK_LE(imm->value, static_cast<int64_t>(kCoreAll))
+        << "T.Task pinned_core_mask exceeds the supported AIV/AIC mask";
+    CoreMask mask = static_cast<CoreMask>(imm->value);
+    ICHECK(IsValidCoreMask(mask))
+        << "T.Task has invalid pinned_core_mask " << imm->value;
+    return mask;
+  }
+  return std::nullopt;
+}
+
 // Parse recognized task metadata from the structured node payload. Legacy
 // scalar payloads carry no metadata.
 inline TaskMetadata ParseTaskMetadata(const ffi::Any &node) {

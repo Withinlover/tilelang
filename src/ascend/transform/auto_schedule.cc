@@ -1737,8 +1737,13 @@ tvm::transform::Pass AutoSchedule(bool preserve_order = false) {
           [](const TilelangKernelContext &context) {
             ScheduledTIR scheduled_tir =
                 DecodeScheduledTIR(context.root, context.outer_ctx);
+            L0StorageGroups groups(CollectL0SFBindings(context.root));
             FreezeNodeStages(scheduled_tir.tree);
             scheduled_tir.metadata.buffer_versions = {};
+            scheduled_tir.metadata.manual_buffer_versions =
+                ExpandL0StorageGroupValues(
+                    scheduled_tir.metadata.manual_buffer_versions, groups,
+                    "manual version counts");
             scheduled_tir.metadata.unlimit_memory_scopes = {};
             return EncodeScheduledTIR(std::move(scheduled_tir));
           });

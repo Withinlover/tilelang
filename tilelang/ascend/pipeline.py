@@ -21,14 +21,18 @@ from .target import target_is_pto
 from .transform.distributed import (
     AUTO_SYNC,
     add_launch_record,
+    dissolve_explicit_core_blocks,
+    first_manual_sync_op,
     has_any_sync_op,
     has_buffer_alias_map,
-    has_manual_sync_or_core_blocks,
+    has_explicit_core_blocks,
     has_progress_handoff,
+    has_temp_call_annotations,
     lower_distributed_regions,
     mark_distributed,
     preserves_order,
     strip_progress_handoffs,
+    strip_temp_call_annotations,
 )
 
 _MERGE_UB_ALIGNMENT = 32
@@ -137,27 +141,45 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
             if not isinstance(func, tirx.PrimFunc):
                 continue
             if preserves_order(func):
-                # Distributed kernels without explicit manual sync flags or
-                # CUBE/VECTOR blocks share the unified scheduling pipeline;
-                # AutoSchedule preserves statement order on tl.distributed.preserve_order.
-                if not has_manual_sync_or_core_blocks(func):
+                # Distributed kernels without user-written manual sync flags
+                # share the unified scheduling pipeline; AutoSchedule preserves
+                # statement order on tl.distributed.preserve_order.
+                manual_op = first_manual_sync_op(func)
+                if manual_op is None:
                     sched_names.add(gvar.name_hint)
                     auto_sync_names.add(gvar.name_hint)
+                else:
+                    logging.getLogger(__name__).debug(
+                        "Distributed kernel %s contains manual sync op %s; keeping manual synchronization",
+                        gvar.name_hint,
+                        manual_op,
+                    )
             else:
                 sched_names.add(gvar.name_hint)
 
         if sched_names:
             sched_all = len(sched_names) == len(mod.functions)
             sched = mod if sched_all else IRModule({gv: f for gv, f in mod.functions.items() if gv.name_hint in sched_names})
-            # Snapshot distributed kernels before stripping handoffs so a kernel
-            # whose synchronization is entirely removed can be restored below.
+            # Snapshot kernels with compiler-emitted progress handoffs before
+            # stripping so any kernel whose synchronization is entirely removed
+            # can be restored below.
+            handoff_names = {
+                gv.name_hint
+                for gv, f in sched.functions.items()
+                if isinstance(f, tirx.PrimFunc) and has_progress_handoff(f)
+            }
             manual_snapshot = {
                 gv.name_hint: f
                 for gv, f in sched.functions.items()
-                if isinstance(f, tirx.PrimFunc) and gv.name_hint in auto_sync_names
+                if isinstance(f, tirx.PrimFunc) and gv.name_hint in handoff_names
             }
-            if auto_sync_names:
+            if handoff_names:
                 sched = strip_progress_handoffs(sched)
+            if any(
+                isinstance(f, tirx.PrimFunc) and gv.name_hint in auto_sync_names and has_explicit_core_blocks(f)
+                for gv, f in sched.functions.items()
+            ):
+                sched = dissolve_explicit_core_blocks(sched)
             sched = ascend_transform.NormalizeControlFlowForSchedule()(sched)
             sched = ascend_transform.NormalizeConflictHints()(sched)
             sched = ascend_transform.MaterializeScheduleUnits()(sched)
@@ -175,13 +197,12 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
             if manual_snapshot:
                 # Safety net: restore the manual form if progress handoffs were
                 # stripped and InsertSync emitted zero synchronization ops
-                # (e.g. a trailing window-scope poll with no local consumer).
+                # (e.g. a trailing window/device-scope poll with no consumer).
                 reverted = {
                     gv.name_hint
                     for gv, func in sched.functions.items()
                     if isinstance(func, tirx.PrimFunc)
                     and gv.name_hint in manual_snapshot
-                    and has_progress_handoff(manual_snapshot[gv.name_hint])
                     and not has_any_sync_op(func)
                 }
                 for name in sorted(reverted):
@@ -189,8 +210,8 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
                     sched.update({gvar: manual_snapshot[name]})
                     auto_sync_names.discard(name)
                     logging.getLogger(__name__).warning(
-                        "InsertSync: kernel %s lost all synchronization under "
-                        "automatic distributed sync; falling back to its manual form",
+                        "InsertSync: kernel %s lost all synchronization after "
+                        "stripping progress handoffs; falling back to its manual form",
                         name,
                     )
 
@@ -202,6 +223,8 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     if has_ordered:
         mod = lower_distributed_regions(mod)
         mod = ascend_transform.AscendExpandTeamOps()(mod)
+    elif any(isinstance(f, tirx.PrimFunc) and has_temp_call_annotations(f) for f in mod.functions.values()):
+        mod = strip_temp_call_annotations(mod)
     mod = tilelang.transform.Simplify()(mod)
 
     mod = ascend_transform.NormalizeBufferVersion()(mod)
