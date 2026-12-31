@@ -72,6 +72,8 @@ from .communication import __all__ as _COMMUNICATION_ALL
 from .mc2 import *  # noqa: F401,F403
 from .mc2 import __all__ as _MC2_ALL
 from . import simd as simd  # noqa: F401 (exposed as T.simd.*)
+from . import ccu as ccu
+from .ccu import CCU_kernel as CCU_kernel
 from . import vmi as vmi  # noqa: F401 (exposed as T.vmi.*)
 
 # Scalar reciprocal sqrt is a frontend composition of common math ops.
@@ -134,6 +136,8 @@ _ASCEND_API_ALL = (
     "rng_rand_float",
     "rsqrt",
     "simd",
+    "ccu",
+    "CCU_kernel",
     "vmi",
     "unroll",
 )
